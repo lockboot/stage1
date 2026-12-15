@@ -19,10 +19,9 @@ libc = "0.2"
 ed25519-compact = { version = "2", default-features = false }
 
 # Pinned to an immutable SHA + a `version` guard (the build fails if the rev drifts to a commit
-# whose crate version isn't 0.4.1). For now: lockboot/vaportpm#15 (boot_nvme), unreleased;
-# repin to its release commit before this merges. After changing the rev,
+# whose crate version isn't 0.4.2): the vaportpm v0.4.2 release commit. After changing the rev,
 # `make update-vaportpm` re-resolves Cargo.lock.
-vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "78a87b8251aa36bbd0423752854dbc293f88d0ea", version = "=0.4.1" }
+vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "2d1877b273c5b6d7e477fbf2f897137ef50bc59f", version = "=0.4.2" }
 
 reqwest = { version = "=0.12.24", default-features = false, features = ["blocking", "rustls-tls-webpki-roots-no-provider"] }
 rustls = { version = "=0.23.23", default-features = false, features = ["std", "tls12"] }
