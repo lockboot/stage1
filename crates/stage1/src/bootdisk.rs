@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The boot disk's GPT digests, for the attestation.
+//! The boot disk's GPT digests and NVMe identity, for the attestation.
 //!
 //! The firmware measures the boot disk's GPT (`EV_EFI_GPT_EVENT`, PCR5; PCR2 on GCE TDX), and
 //! stage2 rewrites that GPT, so a verifier needs the digests to replay the PCR. They are read
 //! from the disk here rather than from the firmware event log, which not every platform hands
-//! to Linux intact.
+//! to Linux intact. The firmware also names the disk's boot option after its NVMe identity
+//! and measures that variable into PCR1 (on EC2 it carries the EBS volume ID), so the
+//! identity of the same disk goes with the digests.
 //!
 //! Identifying the disk duplicates stage2's `blockdev::find_boot_device()` rules (keep them in
 //! step): a disk carrying the lockboot data partition, else the one disk with an EFI System
@@ -14,7 +16,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use vaportpm_attest::gpt::uefi_gpt_data_device;
-use vaportpm_attest::GptDigests;
+use vaportpm_attest::{BootDisk, GptDigests, NvmeIdentity};
 
 /// EFI System Partition type GUID c12a7328-f81f-11d2-ba4b-00a0c93ec93b, in on-disk byte order.
 const ESP_TYPE: [u8; 16] = [
@@ -25,15 +27,23 @@ const DATA_TYPE: [u8; 16] = [
     0x2d, 0x6b, 0x8f, 0x1c, 0x5e, 0xaf, 0x3b, 0x4d, 0x9c, 0x4f, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70,
 ];
 
-/// GPT digests of the boot disk.
-pub fn gpt_digests() -> Result<GptDigests> {
+/// GPT digests and NVMe identity of the boot disk.
+pub fn boot_disk() -> Result<BootDisk> {
     let (dev, data) = find_boot_disk()?;
+    let nvme = NvmeIdentity::read_device(&dev)?;
     eprintln!(
-        "stage1: boot disk {} ({} bytes of UEFI_GPT_DATA)",
+        "stage1: boot disk {} ({} bytes of UEFI_GPT_DATA){}",
         dev.display(),
-        data.len()
+        data.len(),
+        match &nvme {
+            Some(n) => format!(", NVMe {} {} nsid {}", n.model, n.serial, n.nsid),
+            None => String::new(),
+        }
     );
-    Ok(GptDigests::of(&data))
+    Ok(BootDisk {
+        gpt: GptDigests::of(&data),
+        nvme,
+    })
 }
 
 /// The boot disk and its `UEFI_GPT_DATA`.

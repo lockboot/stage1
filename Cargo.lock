@@ -2046,7 +2046,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "vaportpm-attest"
 version = "0.4.1"
-source = "git+https://github.com/lockboot/vaportpm?rev=157ec04bf2efafc9d096dd063c904d9739156a86#157ec04bf2efafc9d096dd063c904d9739156a86"
+source = "git+https://github.com/lockboot/vaportpm?rev=78a87b8251aa36bbd0423752854dbc293f88d0ea#78a87b8251aa36bbd0423752854dbc293f88d0ea"
 dependencies = [
  "anyhow",
  "base64",
