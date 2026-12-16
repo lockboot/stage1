@@ -142,8 +142,9 @@ sysctl user/max_user_namespaces 0
 sysctl dev/tty/ldisc_autoload 0
 sysctl dev/tty/legacy_tiocsti 0
 sysctl vm/mmap_min_addr 65536
-# Kernel instrumentation (no business running in production):
-sysctl kernel/ftrace_enabled 0
+# Kernel instrumentation (no business running in production). ftrace itself is controlled
+# through tracefs, which lockdown=confidentiality (UKI cmdline) restricts; kernel.ftrace_enabled
+# was dropped here because 7.3 deprecated it (it no longer disables ftrace, and writes fail).
 sysctl kernel/stack_tracer_enabled 0
 # Network hardening:
 sysctl net/ipv4/conf/all/rp_filter 1

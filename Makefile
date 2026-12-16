@@ -106,16 +106,19 @@ tools/build-uki/mkuki: docker-build-base
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) \
 		bash -c "cargo build --release --locked -p mkuki --target x86_64-unknown-linux-musl && cp -v target/x86_64-unknown-linux-musl/release/mkuki $@"
 
-# Regenerate tools/build-uki/fedora-deps.mk (pinned, GPG-verified kernel + systemd-boot stub).
-#   make update-fedora-deps FCOS=44.20260621.3.1 [SYSTEMD=259.6-1.fc44] [KERNEL=<nvr>]
-# Kernel NVR is read from the FCOS build manifest; the stub is pulled from Fedora (explicit SYSTEMD,
-# else latest stable via Bodhi). Every RPM's Fedora GPG signature is verified before it is pinned.
+# Regenerate tools/build-uki/fedora-deps.mk and tools/build-uki/sigs/ (pinned, GPG-verified kernel,
+# systemd-boot stub and busybox).
+#   make update-fedora-deps FCOS=44.20260621.3.1 [SYSTEMD=259.6-1.fc44] [BUSYBOX=1.37.0-7.fc44] [KERNEL=<nvr>]
+# Kernel NVR is read from the FCOS build manifest (or KERNEL=); the stub and busybox are pulled from
+# Fedora (explicit, else latest stable via Bodhi). Every RPM's Fedora GPG signature is verified before
+# it is pinned, and its signature header vendored in sigs/ (update-fedora-deps.py).
 .PHONY: update-fedora-deps
 update-fedora-deps: docker-build-base
-	@[ -n "$(FCOS)" ] || [ -n "$(KERNEL)" ] || { echo "set FCOS=<version> (and optionally SYSTEMD=<nvr>)"; exit 1; }
+	@[ -n "$(FCOS)" ] || [ -n "$(KERNEL)" ] || { echo "set FCOS=<version> or KERNEL=<nvr> (and optionally SYSTEMD=, BUSYBOX=)"; exit 1; }
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) \
 		python3 tools/build-uki/update-fedora-deps.py \
-			$(if $(FCOS),--fcos $(FCOS)) $(if $(SYSTEMD),--systemd $(SYSTEMD)) $(if $(KERNEL),--kernel $(KERNEL))
+			$(if $(FCOS),--fcos $(FCOS)) $(if $(SYSTEMD),--systemd $(SYSTEMD)) $(if $(KERNEL),--kernel $(KERNEL)) \
+			$(if $(BUSYBOX),--busybox $(BUSYBOX))
 
 
 #####################################################################
