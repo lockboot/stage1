@@ -11,7 +11,7 @@
 #   STAGE0_BOOT_DISK=<path>   explicit boot.disk (out-of-workspace escape hatch)
 #   TRACE=1                   capture the guest TCP stream to ./stage0-trace.pcap
 
-.PRECIOUS: tools/build-uki/% build/%/stage2 build/%/linux.efi.sig
+.PRECIOUS: tools/build-uki/% build/%/stage2 build/%/linux.efi.sig build/%/lockboot-deploy
 
 all: build
 
@@ -56,6 +56,11 @@ fmt-fix: docker-build-base ## Apply rustfmt across the whole workspace (no --che
 .PHONY: update-vaportpm
 update-vaportpm: docker-build-base
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) cargo update -p vaportpm-attest
+
+# Re-lock the workspace's own crates (after a version bump); every dependency stays as locked.
+.PHONY: update-lock
+update-lock: docker-build-base
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) cargo update --workspace
 
 
 #####################################################################
@@ -177,6 +182,15 @@ DEPLOY := target/x86_64-unknown-linux-musl/debug/lockboot-deploy
 .PHONY: deploy-bin
 deploy-bin: docker-build-base
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) cargo build -p deploy
+
+# The released lockboot-deploy: static musl, one per host arch (a release asset next to the UKI).
+# Its own cargo invocation, like stage1's (see tools/build-uki/%/stage1).
+.PHONY: deploy-x86_64 deploy-aarch64
+deploy-x86_64 deploy-aarch64: deploy-%: build/%/lockboot-deploy
+build/%/lockboot-deploy: docker-build-base
+	mkdir -p build/$*
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) \
+		bash -c "rustup target add $*-unknown-linux-musl && cargo build --release --locked -p deploy --target $*-unknown-linux-musl && cp -v target/$*-unknown-linux-musl/release/lockboot-deploy $@"
 
 # ed25519 release key for SIGN=1 (signed-mode admission). stage0 only ever sees the public half,
 # pinned in the _stage1 doc; the private key signs the UKI. Generated in the build container
@@ -352,26 +366,3 @@ clean:
 distclean: clean
 	$(MAKE) -C tools/build-uki clean
 
-
-#####################################################################
-# Git tagging helpers
-
-TAG ?= v0.1.0
-
-tag:
-	@echo "Creating tag: $(TAG)"
-	git tag -d $(TAG) 2>/dev/null || true
-	git push origin :refs/tags/$(TAG) 2>/dev/null || true
-	git tag -a $(TAG) -m "Release $(TAG)"
-	git push origin $(TAG)
-
-untag:
-	@echo "Deleting tag: $(TAG)"
-	git tag -d $(TAG) 2>/dev/null || true
-	git push origin :refs/tags/$(TAG) 2>/dev/null || true
-
-list-tags:
-	git tag -l
-
-git-edit:
-	git commit --amend --no-edit

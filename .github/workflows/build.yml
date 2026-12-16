@@ -36,10 +36,11 @@ jobs:
       # `make` builds the docker build-image once (docker-build-base) and produces:
       #   tools/build-uki/<arch>/linux.efi (+ .sha256, os-release, busybox, stage1)
       #   build/<arch>/stage2 (the example leaf payload)
+      #   build/<arch>/lockboot-deploy (the deploy tool, a static binary for <arch> hosts)
       # No workspace / sibling repos needed: vaportpm is pulled from git, stage0 is not
       # a build-time dependency (it netboots the UKI at runtime).
-      - name: Build UKI + example-stage2 for ${{ matrix.arch }}
-        run: make ${{ matrix.arch }} stage2-${{ matrix.arch }}
+      - name: Build UKI + example-stage2 + lockboot-deploy for ${{ matrix.arch }}
+        run: make ${{ matrix.arch }} stage2-${{ matrix.arch }} deploy-${{ matrix.arch }}
 
       # UKI (stage1) track: the netboot payload + its sha256 pin, busybox/stage1 for the runtime
       # image, and the example-stage2 leaf. Collected into one directory so the artifact holds
@@ -49,7 +50,7 @@ jobs:
         run: |
           mkdir -p dist/${{ matrix.arch }}
           cp tools/build-uki/${{ matrix.arch }}/{linux.efi,linux.efi.sha256,stage1.replay.json,stage1-exec.replay.json,os-release,busybox,stage1} \
-             build/${{ matrix.arch }}/stage2 dist/${{ matrix.arch }}/
+             build/${{ matrix.arch }}/{stage2,lockboot-deploy} dist/${{ matrix.arch }}/
 
       - name: Upload UKI artifacts for ${{ matrix.arch }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -87,9 +88,11 @@ jobs:
         run: |
           for arch in x86_64 aarch64; do
             mkdir -p "contents/$arch" && unzip -q "uki-$arch.zip" -d "contents/$arch"
+            cp "contents/$arch/lockboot-deploy" "lockboot-deploy-$arch-linux-musl"
           done
           {
             sha256sum uki-x86_64.zip uki-aarch64.zip
+            sha256sum lockboot-deploy-x86_64-linux-musl lockboot-deploy-aarch64-linux-musl
             (cd contents && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
           } > subjects.sha256
           cat subjects.sha256
@@ -106,9 +109,12 @@ jobs:
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           tag_name: ${{ github.ref_name }}
+          # The deploy tool also ships standalone, so a user fetches just the binary for their host.
           files: |
             uki-x86_64.zip
             uki-aarch64.zip
+            lockboot-deploy-x86_64-linux-musl
+            lockboot-deploy-aarch64-linux-musl
           draft: true
           prerelease: true
           generate_release_notes: true

@@ -1,6 +1,6 @@
 [package]
 name = "deploy"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license.workspace = true
 description = "Lock.Boot deploy tool: sign payloads, compose mirror URLs, and emit the _stage1/_stage2 user-data + an upload-ready directory."

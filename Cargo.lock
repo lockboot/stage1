@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "deploy"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "ed25519-sign"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "example-stage2"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
@@ -1023,7 +1023,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "metadata"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-compact",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "mkuki"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1718,7 +1718,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stage1"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
