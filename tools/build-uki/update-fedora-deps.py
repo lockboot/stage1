@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Regenerate fedora-deps.mk: the pinned kernel + systemd-boot-stub versions and SHA256s for the UKI.
+"""Regenerate fedora-deps.mk: the pinned kernel, systemd-boot stub and busybox for the UKI.
 
 Bump the deps with e.g.:
 
-    make update-fedora-deps FCOS=44.20260621.3.1 SYSTEMD=259.6-1.fc44
+    make update-fedora-deps FCOS=44.20260621.3.1 SYSTEMD=259.6-1.fc44 BUSYBOX=1.37.0-7.fc44
 
-The kernel NVR comes from the Fedora CoreOS build manifest (what FCOS actually ships); the
-systemd-boot stub is pulled straight from Fedora (FCOS uses grub, not sd-boot), pinned either
-explicitly via --systemd or to the latest stable in that Fedora release via Bodhi. Every RPM is
-downloaded from Koji and its Fedora GPG signature verified (verify-rpm-gpg.sh) before its SHA256 is
-recorded, so the pins provably correspond to genuinely Fedora-signed packages -- not just "whatever
-bytes were at that URL when someone ran the bump".
+The kernel NVR comes from the Fedora CoreOS build manifest (what FCOS actually ships), or --kernel;
+the systemd-boot stub and busybox (Fedora builds it static against musl) are pulled straight from
+Fedora, pinned explicitly or to the latest stable in that Fedora release via Bodhi.
+
+koji keeps every build's unsigned RPMs, but prunes the signed copies of superseded builds. So each
+RPM is fetched unsigned, together with koji's cached signature header for the release key
+(data/sigcache/<keyid>/), and the signed RPM rebuilt from the two (rpm-splice-sig.py). Its Fedora
+GPG signature is verified (verify-rpm-gpg.sh) and, while koji still has the signed copy, it must be
+byte-identical. The signature header is vendored in sigs/ and the signed RPM's SHA256 pinned, so
+every build repeats the same check from the unsigned RPM alone.
 
 Runs inside the build image (needs python3, rpm, gnupg, wget/urllib, the committed Fedora key).
 """
@@ -24,6 +28,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +41,9 @@ PACKAGES = (
     ("FEDORA_KERNEL_CORE", "kernel-core", "kernel"),
     ("FEDORA_KERNEL_MODULES", "kernel-modules-core", "kernel"),
     ("SYSTEMD_BOOT", "systemd-boot-unsigned", "systemd"),
+    ("BUSYBOX", "busybox", "busybox"),
 )
+SIGS = os.path.join(HERE, "sigs")
 
 
 def fetch(url):
@@ -94,17 +101,17 @@ def kernel_nvr_from_fcos(version, stream):
     )
 
 
-def systemd_nvr_from_bodhi(release):
-    """Latest stable systemd build (version-release) for Fedora <release>, via Bodhi."""
-    url = (f"https://bodhi.fedoraproject.org/updates/?packages=systemd"
+def nvr_from_bodhi(package, release):
+    """Latest stable build (version-release) of <package> for Fedora <release>, via Bodhi."""
+    url = (f"https://bodhi.fedoraproject.org/updates/?packages={package}"
            f"&releases=F{release}&status=stable&rows_per_page=10")
     data = json.loads(fetch(url))
     for upd in data.get("updates", []):
         for build in upd.get("builds", []):
-            m = re.fullmatch(r"systemd-(.+)", build["nvr"])
+            m = re.fullmatch(rf"{re.escape(package)}-(\d.+)", build["nvr"])
             if m and f".fc{release}" in m.group(1):
                 return m.group(1)
-    raise SystemExit(f"could not find a stable systemd build for F{release} via Bodhi; pass --systemd.")
+    raise SystemExit(f"could not find a stable {package} build for F{release} via Bodhi; pass it explicitly.")
 
 
 def split_nvr(nvr):
@@ -120,27 +127,46 @@ def release_number(rel):
     return m.group(1)
 
 
-def signed_base(srcname, version, release, sigkey):
-    # kojipkgs/packages/<src> serves the UNSIGNED build; the GPG-signed copies live under
-    # data/signed/<short-key-id>/. That is the only path whose RPMs carry a Fedora signature.
-    return f"{KOJI}/{srcname}/{version}/{release}/data/signed/{sigkey}"
+def unsigned_base(srcname, version, release):
+    # kojipkgs/packages/<src>/<ver>/<rel>/<arch>/ serves the UNSIGNED build, permanently.
+    return f"{KOJI}/{srcname}/{version}/{release}"
+
+
+def download(url, path):
+    print(f"  fetching {url}")
+    with urllib.request.urlopen(url, timeout=120) as r, open(path, "wb") as f:
+        for chunk in iter(lambda: r.read(1 << 20), b""):
+            f.write(chunk)
 
 
 def download_verify_sha256(binrpm, srcname, nvr, arch, keyfile, sigkey):
-    """Download one signed RPM from Koji, GPG-verify it, return its sha256 hex."""
+    """Rebuild one signed RPM from koji's unsigned RPM and cached signature header, GPG-verify it,
+    check it against koji's signed copy if that still exists, vendor the signature header in
+    sigs/, and return the signed RPM's sha256 hex."""
     version, release = split_nvr(nvr)
     fname = f"{binrpm}-{nvr}.{arch}.rpm"
-    url = f"{signed_base(srcname, version, release, sigkey)}/{arch}/{fname}"
+    base = f"{KOJI}/{srcname}/{version}/{release}"
     with tempfile.TemporaryDirectory() as td:
-        path = os.path.join(td, fname)
-        print(f"  fetching {url}")
-        with urllib.request.urlopen(url, timeout=120) as r, open(path, "wb") as f:
-            h = hashlib.sha256()
-            for chunk in iter(lambda: r.read(1 << 20), b""):
-                f.write(chunk)
-                h.update(chunk)
-        subprocess.run([os.path.join(HERE, "verify-rpm-gpg.sh"), path, keyfile], check=True)
-        return h.hexdigest()
+        unsigned, sig, signed = (os.path.join(td, n) for n in ("unsigned.rpm", "header.sig", fname))
+        download(f"{base}/{arch}/{fname}", unsigned)
+        download(f"{base}/data/sigcache/{sigkey}/{arch}/{fname}.sig", sig)
+        subprocess.run([os.path.join(HERE, "rpm-splice-sig.py"), unsigned, sig, signed], check=True)
+        subprocess.run([os.path.join(HERE, "verify-rpm-gpg.sh"), signed, keyfile], check=True)
+        data = open(signed, "rb").read()
+        try:
+            koji_signed = fetch(f"{base}/data/signed/{sigkey}/{arch}/{fname}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            print("  (koji's signed copy is pruned; the rebuilt RPM is verified by its signature)")
+        else:
+            if koji_signed != data:
+                raise SystemExit(f"{fname}: the rebuilt signed RPM differs from koji's signed copy")
+            print("  = koji's signed copy")
+        os.makedirs(SIGS, exist_ok=True)
+        with open(os.path.join(SIGS, fname + ".sig"), "wb") as f:
+            f.write(open(sig, "rb").read())
+        return hashlib.sha256(data).hexdigest()
 
 
 def remove_previous(nvr_for):
@@ -155,11 +181,16 @@ def remove_previous(nvr_for):
         stale = [n for n in os.listdir(d)
                  if any(n.startswith(binrpm + "-") and n.endswith(".rpm") for _, binrpm, _ in PACKAGES)
                  and n not in keep]
-        stale += [n for n in ("kernel-core.rpm", "kernel-modules-core.rpm", "stub.efi")
+        stale += [n for n in ("kernel-core.rpm", "kernel-modules-core.rpm", "stub.efi", "busybox")
                   if os.path.lexists(os.path.join(d, n))]
         for n in sorted(stale):
             os.remove(os.path.join(d, n))
             print(f"removed {arch}/{n}")
+    keep = {f"{binrpm}-{nvr_for[srcname]}.{arch}.rpm.sig" for _, binrpm, srcname in PACKAGES for arch in ARCHES}
+    for n in sorted(os.listdir(SIGS)):
+        if n not in keep:
+            os.remove(os.path.join(SIGS, n))
+            print(f"removed sigs/{n}")
 
 
 def main():
@@ -168,6 +199,7 @@ def main():
     ap.add_argument("--stream", default="stable", help="FCOS stream (default: stable)")
     ap.add_argument("--kernel", help="kernel NVR override, e.g. 7.0.12-201.fc44 (else read from --fcos)")
     ap.add_argument("--systemd", help="systemd NVR, e.g. 259.6-1.fc44 (else latest stable via Bodhi)")
+    ap.add_argument("--busybox", help="busybox NVR, e.g. 1.37.0-7.fc44 (else latest stable via Bodhi)")
     args = ap.parse_args()
 
     if args.kernel:
@@ -178,7 +210,8 @@ def main():
         ap.error("need --fcos <version> or --kernel <nvr>")
 
     release = release_number(split_nvr(kernel_nvr)[1])
-    systemd_nvr = args.systemd or systemd_nvr_from_bodhi(release)
+    systemd_nvr = args.systemd or nvr_from_bodhi("systemd", release)
+    busybox_nvr = args.busybox or nvr_from_bodhi("busybox", release)
 
     keyfile = os.path.join(HERE, "keys", f"RPM-GPG-KEY-fedora-{release}-primary")
     if not os.path.exists(keyfile):
@@ -191,9 +224,10 @@ def main():
     sigkey = key_short_id(keyfile)
     print(f"kernel  : {kernel_nvr}  (FCOS {args.fcos or 'n/a'})")
     print(f"systemd : {systemd_nvr}")
+    print(f"busybox : {busybox_nvr}")
     print(f"key     : {keyfile}  (signed/{sigkey})")
 
-    nvr_for = {"kernel": kernel_nvr, "systemd": systemd_nvr}
+    nvr_for = {"kernel": kernel_nvr, "systemd": systemd_nvr, "busybox": busybox_nvr}
     shas = {}
     for stem, binrpm, srcname in PACKAGES:
         for arch in ARCHES:
@@ -201,20 +235,22 @@ def main():
             shas[f"{stem}_SHA256_{arch}"] = download_verify_sha256(
                 binrpm, srcname, nvr_for[srcname], arch, keyfile, sigkey)
 
-    kver, krel = split_nvr(kernel_nvr)
-    sver, srel = split_nvr(systemd_nvr)
     out = os.path.join(HERE, "fedora-deps.mk")
     with open(out, "w") as f:
         f.write(
             "# GENERATED by update-fedora-deps.py -- do not hand-edit.\n"
-            f"# Bump with: make update-fedora-deps FCOS=<version> [SYSTEMD=<nvr>]\n"
-            f"# Kernel from Fedora CoreOS; systemd-boot stub from Fedora {release}. All RPMs are\n"
-            f"# GPG-verified against keys/RPM-GPG-KEY-fedora-{release}-primary at bump time and every build.\n\n"
+            f"# Bump with: make update-fedora-deps FCOS=<version> [SYSTEMD=<nvr>] [BUSYBOX=<nvr>]\n"
+            f"# Kernel from Fedora CoreOS (or KERNEL=); systemd-boot stub and busybox from Fedora {release}.\n"
+            f"# Fetched from koji's unsigned path; each signed RPM is rebuilt with its vendored signature\n"
+            f"# header (sigs/) and GPG-verified against keys/RPM-GPG-KEY-fedora-{release}-primary, at bump\n"
+            f"# time and every build. The SHA256s are the signed RPMs'.\n\n"
             f"FEDORA_RELEASE := {release}\n"
             f"FEDORA_KERNEL_VERSION := {kernel_nvr}\n"
-            f"FEDORA_KERNEL_BASE_URL := {signed_base('kernel', kver, krel, sigkey)}\n"
+            f"FEDORA_KERNEL_BASE_URL := {unsigned_base('kernel', *split_nvr(kernel_nvr))}\n"
             f"SYSTEMD_BOOT_VERSION := {systemd_nvr}\n"
-            f"SYSTEMD_BOOT_BASE_URL := {signed_base('systemd', sver, srel, sigkey)}\n\n")
+            f"SYSTEMD_BOOT_BASE_URL := {unsigned_base('systemd', *split_nvr(systemd_nvr))}\n"
+            f"BUSYBOX_VERSION := {busybox_nvr}\n"
+            f"BUSYBOX_BASE_URL := {unsigned_base('busybox', *split_nvr(busybox_nvr))}\n\n")
         for stem, _, _ in PACKAGES:
             for arch in ARCHES:
                 f.write(f"{stem}_SHA256_{arch} := {shas[f'{stem}_SHA256_{arch}']}\n")

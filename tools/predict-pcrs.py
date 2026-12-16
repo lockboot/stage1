@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-# stage1's PCR replay file -- the stage1 link of the verification path.
+# stage1's PCR replay files -- the stage1 links of the verification path.
 #
-# Given the stage1 UKI (linux.efi), write the events it adds between stage0's handoff and the
-# stage2 handoff, as a pcr-replay/v1 file (format and verifier: workspace tools/pcr-replay). Each
-# event carries a derivation from the UKI AND the digests computed here, independently, so a
-# replay cross-checks both. Confirmed event-by-event against the Linux TCG event log of QEMU
+# Given the stage1 UKI (linux.efi), write the events it adds after stage0's handoff as two
+# pcr-replay/v1 files (format and verifier: workspace tools/pcr-replay), split at stage1's
+# attestation: replay files end at attestation points, so the files up to a quote reproduce it.
+#   stage1.replay.json       the UKI's boot, up to stage1's TPM2_Quote (PCR11, PCR9, PCR5).
+#   stage1-exec.replay.json  after the quote: stage1 measuring the stage2 it runs (PCR14).
+# Each UKI event carries a derivation from the UKI AND the digests computed here, independently,
+# so a replay cross-checks both. Confirmed event-by-event against the Linux TCG event log of QEMU
 # stage0 -> stage1 -> stage2 boots (x86_64, aarch64; sha1/256/384/512):
 #
 #   PCR11  systemd-stub, EV_IPL: for each UKI section in systemd's fixed order, H(name + NUL)
@@ -14,14 +17,15 @@
 #          holding .osrel as /.extra/os-release; see stub_initrd()).
 #   PCR5   firmware, EV_EFI_ACTION, at the kernel's ExitBootServices: "Exit Boot Services
 #          Invocation", "Exit Boot Services Returned with Success".
-#   PCR14  stage1's direct TPM2_PCR_Extend of stage2: H_bank(sha256(stage2)), not logged. An
-#          input (stage2 is the deployment's choice).
+#   PCR14  stage1's direct TPM2_PCR_Extend of stage2: H_bank(sha256(stage2)), not logged, after
+#          its quote (stage1-exec.replay.json). An input (stage2 is the deployment's choice).
 #   PCR10  IMA: extended by the kernel from here on, its own log -- unpredictable.
 #   others not extended. The kernel is NOT measured into PCR4: stage0 loads the UKI through its
 #          own Security2 override (no firmware image measurement), so the UKI is covered by
 #          PCR14 (whole file, stage0's event) and PCR11 (per section) instead.
 #
-# usage: predict-pcrs.py --uki linux.efi --replay stage1.replay.json [--banks sha256,sha384]
+# usage: predict-pcrs.py --uki linux.efi --replay stage1.replay.json \
+#            --exec-replay stage1-exec.replay.json [--banks sha256,sha384]
 from __future__ import annotations
 
 import argparse
@@ -84,6 +88,10 @@ def stub_initrd(secs: dict[str, bytes]) -> bytes:
     return _pad4(secs[".initrd"]) + cpio
 
 
+def arch(secs: dict[str, bytes]) -> str:
+    return "x86_64" if b"x86_64" in secs[".uname"] else "aarch64"
+
+
 def replay_file(uki: bytes, banks: list[str]) -> dict[str, Any]:
     secs = pe_sections(uki)
     bad = [s for s in MEASURED_UNVERIFIED + [".pcrsig"] if s in secs]
@@ -118,35 +126,51 @@ def replay_file(uki: bytes, banks: list[str]) -> dict[str, Any]:
         {"pcr": pcr, "type": typ, "by": by, "about": about, "derive": expr,
          "digests": {b: getattr(hashlib, b)(data).hexdigest() for b in banks}}
         for pcr, typ, by, about, expr, data in ev]
-    events.append({"pcr": 14, "type": "unlogged", "by": "stage1",
-                   "about": "the stage2 stage1 verified and runs: H_bank(sha256(stage2))",
-                   "derive": {"input": "stage2"}})
     return {
         "schema": "pcr-replay/v1",
-        "name": "stage1 " + ("x86_64" if b"x86_64" in secs[".uname"] else "aarch64"),
-        "about": "The stage1 UKI, from stage0's handoff to the stage2 handoff: systemd-stub, the "
-                 "kernel's EFI stub and ExitBootServices, then stage1 measuring stage2.",
+        "name": "stage1 " + arch(secs),
+        "about": "The stage1 UKI, from stage0's handoff to stage1's attestation (its TPM2_Quote): "
+                 "systemd-stub, the kernel's EFI stub and ExitBootServices. stage1 then measures "
+                 "the stage2 it runs: stage1-exec.replay.json.",
         "artifacts": {UKI: {"sha256": hashlib.sha256(uki).hexdigest()}},
         "entry": UKI,
-        "inputs": {"stage2": {"about": "sha256 of the stage2 binary stage1 runs (the next stage)",
-                              "next_entry": True}},
-        "unextended": [0, 1, 2, 3, 4, 6, 7, 8, 12, 13] + list(range(15, 24)),
+        "unextended": [0, 1, 2, 3, 4, 6, 7, 8, 12, 13, 14] + list(range(15, 24)),
         "unpredictable": {"10": "IMA (the kernel's own measurement log)"},
         "events": events,
     }
 
 
+def exec_file(uki: bytes) -> dict[str, Any]:
+    a = arch(pe_sections(uki))
+    return {
+        "schema": "pcr-replay/v1",
+        "name": "stage1-exec " + a,
+        "about": "stage1 after its attestation: it measures the stage2 it verified, then runs it. "
+                 "Follows stage1.replay.json; any stage2's file follows this one.",
+        "inputs": {"stage2": {"about": "sha256 of the stage2 binary stage1 runs (the next stage)",
+                              "next_entry": True}},
+        "unextended": [p for p in range(24) if p not in (10, 14)],
+        "unpredictable": {"10": "IMA (the kernel's own measurement log)"},
+        "events": [{"pcr": 14, "type": "unlogged", "by": "stage1",
+                    "about": "the stage2 stage1 verified and runs: H_bank(sha256(stage2))",
+                    "derive": {"input": "stage2"}}],
+    }
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Write stage1's PCR replay file")
+    ap = argparse.ArgumentParser(description="Write stage1's PCR replay files")
     ap.add_argument("--uki", required=True, help="the stage1 UKI (linux.efi)")
-    ap.add_argument("--replay", required=True, help="write the pcr-replay/v1 file here")
+    ap.add_argument("--replay", required=True, help="write stage1.replay.json (up to the quote) here")
+    ap.add_argument("--exec-replay", required=True,
+                    help="write stage1-exec.replay.json (stage1 measuring stage2) here")
     ap.add_argument("--banks", default="sha256,sha384", help="comma-separated (default sha256,sha384)")
     a = ap.parse_args()
     with open(a.uki, "rb") as f:
         uki = f.read()
-    with open(a.replay, "w") as f:
-        json.dump(replay_file(uki, a.banks.split(",")), f, indent=2)
-        f.write("\n")
+    for path, doc in ((a.replay, replay_file(uki, a.banks.split(","))), (a.exec_replay, exec_file(uki))):
+        with open(path, "w") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
 
 
 if __name__ == "__main__":

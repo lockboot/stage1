@@ -48,7 +48,7 @@ jobs:
       - name: Collect release files for ${{ matrix.arch }}
         run: |
           mkdir -p dist/${{ matrix.arch }}
-          cp tools/build-uki/${{ matrix.arch }}/{linux.efi,linux.efi.sha256,stage1.replay.json,os-release,busybox,stage1} \
+          cp tools/build-uki/${{ matrix.arch }}/{linux.efi,linux.efi.sha256,stage1.replay.json,stage1-exec.replay.json,os-release,busybox,stage1} \
              build/${{ matrix.arch }}/stage2 dist/${{ matrix.arch }}/
 
       - name: Upload UKI artifacts for ${{ matrix.arch }}

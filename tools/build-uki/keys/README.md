@@ -1,12 +1,22 @@
 # Fedora package signing keys
 
-The UKI's kernel and systemd-boot stub are Fedora RPMs, pulled from koji's **signed** path and
-GPG-verified against the Fedora release signing key on every download (`../download-verify-rpm.sh` ->
-`../verify-rpm-gpg.sh`) and at bump time (`../update-fedora-deps.py`). This directory holds the
-trusted public keys, one per Fedora release, named `RPM-GPG-KEY-fedora-<N>-primary`.
+The UKI's kernel, systemd-boot stub and busybox are Fedora RPMs, GPG-verified against the Fedora
+release signing key on every download (`../download-verify-rpm.sh` -> `../verify-rpm-gpg.sh`) and at
+bump time (`../update-fedora-deps.py`). This directory holds the trusted public keys, one per Fedora
+release, named `RPM-GPG-KEY-fedora-<N>-primary`.
 
-These keys are the **trust anchor** for the kernel/stub supply chain: a SHA256 pin only says "these
-exact bytes", but the GPG signature proves the bytes are genuinely Fedora's.
+These keys are the **trust anchor** for the UKI's supply chain: a SHA256 pin only says "these exact
+bytes", but the GPG signature proves the bytes are genuinely Fedora's.
+
+## Signature headers (`../sigs/`)
+
+koji serves every build's unsigned RPMs permanently, but prunes the signed copies
+(`data/signed/<keyid>/`) of superseded builds. A signed RPM is the unsigned one with a signature
+header in place of its own, and koji keeps each key's header as
+`data/sigcache/<keyid>/<arch>/<rpm>.sig`. `../sigs/` vendors those headers for the pinned RPMs, so a
+build fetches the unsigned RPM, rebuilds the signed one (`../rpm-splice-sig.py`), and checks its
+SHA256 pin and its signature against the key here. `update-fedora-deps.py` writes them, after
+checking the rebuilt RPM against koji's signed copy while that still exists.
 
 ## Trusted keys
 

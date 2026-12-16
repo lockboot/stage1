@@ -322,10 +322,12 @@ cp "${KERNEL_PATH}" "${OUTPUT_DIR}/vmlinuz-${KERNEL_VERSION}"
 UKI_SHA256=$(sha256sum "${UKI_PATH}" | cut -d' ' -f1)
 echo "${UKI_SHA256}  linux.efi" > "${OUTPUT_DIR}/linux.efi.sha256"
 
-# stage1's PCR replay file (pcr-replay/v1): the events it adds after stage0's handoff, derived
+# stage1's PCR replay files (pcr-replay/v1): the events it adds after stage0's handoff, split at
+# stage1's quote (stage1.replay.json, then stage1-exec.replay.json), derived
 # from linux.efi alone (see tools/predict-pcrs.py).
 python3 "${SCRIPT_DIR}/../predict-pcrs.py" --uki "${UKI_PATH}" \
-    --replay "${OUTPUT_DIR}/stage1.replay.json"
+    --replay "${OUTPUT_DIR}/stage1.replay.json" \
+    --exec-replay "${OUTPUT_DIR}/stage1-exec.replay.json"
 
 echo "UKI sha256: ${UKI_SHA256}"
 echo "Wrote ${OUTPUT_DIR}/linux.efi.sha256"
