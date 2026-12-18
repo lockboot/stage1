@@ -5,8 +5,8 @@
 //! Shared by the stage1 **verifier** (deserialize + `admission`/`validate`) and the deploy
 //! **emitter** (construct + serialize), so the format has one definition and can't drift.
 //! `_stage1` (stage0, the UKI hop) and `_stage2` (stage1, the payload hop) have the same shape;
-//! they differ only in transport policy, captured by [`Profile`] — stage0 is http-only (no TLS),
-//! stage1 allows https. Both allow fallback URL lists.
+//! both take http:// or https:// URLs (stage0 and stage1 each speak TLS 1.3) and fallback URL
+//! lists.
 //!
 //! Each per-architecture entry ([`ArchConfig`]) is a **discriminated union** — either a
 //! [`Payload`] (admit a concrete binary now, by sha256 pin or ed25519-signed) or a [`ManifestRef`]
@@ -151,16 +151,6 @@ pub struct ManifestRef {
     pub sha256: Option<String>,
 }
 
-/// Transport policy per stage: stage0 (the UKI hop) has no TLS, stage1 (the payload hop)
-/// does. Both allow fallback URL lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    /// `_stage1` — http:// only.
-    Stage0,
-    /// `_stage2` — http:// or https://.
-    Stage1,
-}
-
 /// Resolved payload-admission mode. `*_url` templates still carry a raw `{sha256}`; the consumer
 /// substitutes it once the payload digest is known.
 pub enum Admit {
@@ -173,12 +163,12 @@ pub enum Admit {
     },
 }
 
-fn ok_url(s: &str, allow_https: bool) -> bool {
-    (s.starts_with("http://") || (allow_https && s.starts_with("https://")))
+fn ok_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
         && s.chars().all(|c| c.is_ascii_graphic())
 }
-fn ok_list(l: &UrlList, allow_https: bool) -> bool {
-    !l.0.is_empty() && l.0.iter().all(|s| ok_url(s, allow_https))
+fn ok_list(l: &UrlList) -> bool {
+    !l.0.is_empty() && l.0.iter().all(|s| ok_url(s))
 }
 fn ok_sha256(hex: &str) -> bool {
     hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -192,43 +182,30 @@ fn ok_pubkey(s: &str) -> Result<(), &'static str> {
 }
 
 impl ArchConfig {
-    /// Validate whichever variant this entry holds, under `profile`'s transport policy.
-    pub fn validate(&self, profile: Profile) -> Result<(), &'static str> {
+    /// Validate whichever variant this entry holds.
+    pub fn validate(&self) -> Result<(), &'static str> {
         match &self.entry {
-            Entry::Payload(p) => p.admission(profile).map(|_| ()),
-            Entry::Manifest(m) => m.validate(profile),
+            Entry::Payload(p) => p.admission().map(|_| ()),
+            Entry::Manifest(m) => m.validate(),
         }
     }
 }
 
 impl Payload {
     /// Validate the URL(s) + the single verification field, returning the selected [`Admit`] mode.
-    pub fn admission(&self, profile: Profile) -> Result<Admit, &'static str> {
-        let allow_https = matches!(profile, Profile::Stage1);
-        if !ok_list(&self.url, allow_https) {
+    pub fn admission(&self) -> Result<Admit, &'static str> {
+        if !ok_list(&self.url) {
             return Err(
                 "url must be a non-empty http(s):// URL (or list of them), printable ASCII",
             );
         }
-        if self
-            .sig_url
-            .as_ref()
-            .is_some_and(|l| !ok_list(l, allow_https))
-        {
+        if self.sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
             return Err("sig_url must be http(s):// URL(s), printable ASCII");
         }
-        if self
-            .args_url
-            .as_ref()
-            .is_some_and(|l| !ok_list(l, allow_https))
-        {
+        if self.args_url.as_ref().is_some_and(|l| !ok_list(l)) {
             return Err("args_url must be http(s):// URL(s), printable ASCII");
         }
-        if self
-            .args_sig_url
-            .as_ref()
-            .is_some_and(|l| !ok_list(l, allow_https))
-        {
+        if self.args_sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
             return Err("args_sig_url must be http(s):// URL(s), printable ASCII");
         }
         if self.args_sig_url.is_some() && self.args_url.is_none() {
@@ -261,19 +238,14 @@ impl Payload {
 }
 
 impl ManifestRef {
-    /// Validate the manifest pointer under `profile`'s transport policy.
-    pub fn validate(&self, profile: Profile) -> Result<(), &'static str> {
-        let allow_https = matches!(profile, Profile::Stage1);
-        if !ok_list(&self.url, allow_https) {
+    /// Validate the manifest pointer.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !ok_list(&self.url) {
             return Err(
                 "manifest url must be a non-empty http(s):// URL (or list), printable ASCII",
             );
         }
-        if self
-            .sig_url
-            .as_ref()
-            .is_some_and(|l| !ok_list(l, allow_https))
-        {
+        if self.sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
             return Err("manifest sig_url must be http(s):// URL(s), printable ASCII");
         }
         if self.sha256.as_ref().is_some_and(|h| !ok_sha256(h)) {
@@ -310,29 +282,29 @@ mod tests {
     #[test]
     fn sha256_mode_ok() {
         assert!(matches!(
-            payload("http://h/p", Some(HASH64), None).admission(Profile::Stage1),
+            payload("http://h/p", Some(HASH64), None).admission(),
             Ok(Admit::Sha256(_))
         ));
     }
 
     #[test]
-    fn https_allowed_on_stage1_only() {
+    fn http_and_https_allowed_other_schemes_not() {
         assert!(payload("https://h/p", Some(HASH64), None)
-            .admission(Profile::Stage1)
+            .admission()
             .is_ok());
-        assert!(payload("https://h/p", Some(HASH64), None)
-            .admission(Profile::Stage0)
-            .is_err());
         assert!(payload("http://h/p", Some(HASH64), None)
-            .admission(Profile::Stage0)
+            .admission()
             .is_ok());
+        assert!(payload("ftp://h/p", Some(HASH64), None)
+            .admission()
+            .is_err());
     }
 
     #[test]
     fn ed25519_mode_ok() {
         let pk = pubkey_b64();
         assert!(matches!(
-            payload("http://h/p", None, Some(&pk)).admission(Profile::Stage1),
+            payload("http://h/p", None, Some(&pk)).admission(),
             Ok(Admit::Ed25519 { .. })
         ));
     }
@@ -341,42 +313,38 @@ mod tests {
     fn both_modes_is_error() {
         let pk = pubkey_b64();
         assert!(payload("http://h/p", Some(HASH64), Some(&pk))
-            .admission(Profile::Stage1)
+            .admission()
             .is_err());
     }
 
     #[test]
     fn neither_mode_is_error() {
-        assert!(payload("http://h/p", None, None)
-            .admission(Profile::Stage1)
-            .is_err());
+        assert!(payload("http://h/p", None, None).admission().is_err());
     }
 
     #[test]
     fn bad_hex_is_error() {
-        assert!(payload("http://h/p", Some("zz"), None)
-            .admission(Profile::Stage1)
-            .is_err());
+        assert!(payload("http://h/p", Some("zz"), None).admission().is_err());
         let sixtyfour_nonhex = "z".repeat(64);
         assert!(payload("http://h/p", Some(&sixtyfour_nonhex), None)
-            .admission(Profile::Stage1)
+            .admission()
             .is_err());
     }
 
     #[test]
     fn bad_pubkey_is_error() {
         assert!(payload("http://h/p", None, Some("not-base64!!"))
-            .admission(Profile::Stage1)
+            .admission()
             .is_err());
         assert!(payload("http://h/p", None, Some("AAAA"))
-            .admission(Profile::Stage1)
+            .admission()
             .is_err());
     }
 
     #[test]
     fn non_http_url_is_error() {
         assert!(payload("ftp://h/p", Some(HASH64), None)
-            .admission(Profile::Stage1)
+            .admission()
             .is_err());
     }
 
@@ -384,7 +352,7 @@ mod tests {
     fn args_url_requires_ed25519() {
         let mut p = payload("http://h/p", Some(HASH64), None);
         p.args_url = Some(UrlList(vec!["http://h/args".into()]));
-        assert!(p.admission(Profile::Stage1).is_err());
+        assert!(p.admission().is_err());
     }
 
     #[test]
@@ -392,7 +360,7 @@ mod tests {
         let pk = pubkey_b64();
         let mut p = payload("http://h/p", None, Some(&pk));
         p.args_sig_url = Some(UrlList(vec!["http://h/args.sig".into()]));
-        assert!(p.admission(Profile::Stage1).is_err());
+        assert!(p.admission().is_err());
     }
 
     #[test]
@@ -404,15 +372,15 @@ mod tests {
             sig_url: None,
             sha256: None,
         };
-        assert!(m.validate(Profile::Stage1).is_ok());
+        assert!(m.validate().is_ok());
         // optional sha256 pin is checked
         m.sha256 = Some("nope".into());
-        assert!(m.validate(Profile::Stage1).is_err());
+        assert!(m.validate().is_err());
         m.sha256 = Some(HASH64.into());
-        assert!(m.validate(Profile::Stage1).is_ok());
+        assert!(m.validate().is_ok());
         // bad pubkey rejected
         m.ed25519 = "AAAA".into();
-        assert!(m.validate(Profile::Stage1).is_err());
+        assert!(m.validate().is_err());
     }
 
     #[test]
@@ -473,11 +441,11 @@ mod tests {
             r#"{{"payload":{{"url":"http://h/p","sha256":"{HASH64}"}}}}"#
         ))
         .unwrap();
-        assert!(p.validate(Profile::Stage1).is_ok());
+        assert!(p.validate().is_ok());
         let m: ArchConfig = serde_json::from_str(&format!(
             r#"{{"manifest":{{"url":"http://h/m","ed25519":"{pk}"}}}}"#
         ))
         .unwrap();
-        assert!(m.validate(Profile::Stage1).is_ok());
+        assert!(m.validate().is_ok());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mkuki"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license.workspace = true
 description = "Build a stage0-bootable Unified Kernel Image from a kernel + container rootfs, no binutils/systemd required."

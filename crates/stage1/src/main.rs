@@ -2,17 +2,19 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use bytes::Bytes;
-use metadata::{Admit, ArchConfig, Entry, ManifestRef, Profile, UrlList, UserData};
-use reqwest::blocking::Client;
-use rustls::crypto::CryptoProvider;
+use lockboot_http::{
+    Client, Connector, Error as HttpError, Method, Stream, TimeProvider, UnixTime,
+};
+use metadata::{Admit, ArchConfig, Entry, ManifestRef, UrlList, UserData};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod bootdisk;
@@ -199,7 +201,7 @@ fn substitute(urls: &[String], hash: &str) -> Vec<String> {
 }
 
 /// Download the first URL that responds (fallback across mirrors for resiliency).
-fn download_first(urls: &[String]) -> Result<Bytes> {
+fn download_first(urls: &[String]) -> Result<Vec<u8>> {
     let mut last: Option<anyhow::Error> = None;
     for url in urls {
         match download_binary(url) {
@@ -243,7 +245,7 @@ fn fetch_signed_args(
 
 /// Try each payload URL until one downloads and admits (mirrors are safe — every
 /// candidate must still pass the same pin/signature).
-fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Bytes, Option<Vec<String>>)> {
+fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)> {
     let mut last: Option<anyhow::Error> = None;
     for url in urls {
         match admit_from(url, mode) {
@@ -258,7 +260,7 @@ fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Bytes, Option<Vec<Str
 }
 
 /// Download one payload candidate and run admission control (a GATE — never measured).
-fn admit_from(url: &str, mode: &Admit) -> Result<(Bytes, Option<Vec<String>>)> {
+fn admit_from(url: &str, mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)> {
     let binary = download_binary(url)?;
     let hash = hex::encode(sha256!(&binary));
     let mut signed_args = None;
@@ -314,7 +316,7 @@ fn stage2(parsed: ParsedData) -> Result<()> {
 /// (with its resolved hash); a repeated (url,hash) is a cycle and fails closed. Returns the payload
 /// bytes, its argv, and the JSON handed to stage2 on stdin (the merged doc, or — when no manifest was
 /// resolved — the received bytes byte-for-byte).
-fn resolve_payload(raw_json: &[u8]) -> Result<(Bytes, Vec<String>, Vec<u8>)> {
+fn resolve_payload(raw_json: &[u8]) -> Result<(Vec<u8>, Vec<String>, Vec<u8>)> {
     let arch = if cfg!(target_arch = "aarch64") {
         "aarch64"
     } else {
@@ -335,7 +337,7 @@ fn resolve_payload(raw_json: &[u8]) -> Result<(Bytes, Vec<String>, Vec<u8>)> {
         match ac.entry {
             Entry::Payload(p) => {
                 let mode = p
-                    .admission(Profile::Stage1)
+                    .admission()
                     .map_err(|m| anyhow!("invalid _stage2 payload: {m}"))?;
                 let (binary, signed_args) = admit_payload(&p.url.0, &mode)?;
                 let args = signed_args.or(p.args).unwrap_or_default();
@@ -349,7 +351,7 @@ fn resolve_payload(raw_json: &[u8]) -> Result<(Bytes, Vec<String>, Vec<u8>)> {
                 return Ok((binary, args, stdin));
             }
             Entry::Manifest(m) => {
-                m.validate(Profile::Stage1)
+                m.validate()
                     .map_err(|e| anyhow!("invalid _stage2 manifest: {e}"))?;
                 let (murl, bytes, hash) = fetch_manifest(&m)?;
                 if history.iter().any(|r| {
@@ -397,7 +399,7 @@ fn set_resolved_manifests(doc: &mut Value, arch: &str, history: &[ManifestRef]) 
 
 /// Fetch a signed manifest (mirror fallback) and verify its detached signature against the pinned
 /// key. Returns the serving URL, the verified bytes, and their hex sha256.
-fn fetch_manifest(m: &ManifestRef) -> Result<(String, Bytes, String)> {
+fn fetch_manifest(m: &ManifestRef) -> Result<(String, Vec<u8>, String)> {
     let mut last: Option<anyhow::Error> = None;
     for url in &m.url.0 {
         match try_fetch_manifest(m, url) {
@@ -411,7 +413,7 @@ fn fetch_manifest(m: &ManifestRef) -> Result<(String, Bytes, String)> {
     Err(last.unwrap_or_else(|| anyhow!("no manifest url provided")))
 }
 
-fn try_fetch_manifest(m: &ManifestRef, url: &str) -> Result<(Bytes, String)> {
+fn try_fetch_manifest(m: &ManifestRef, url: &str) -> Result<(Vec<u8>, String)> {
     let bytes = download_binary(url)?;
     let hash = hex::encode(sha256!(&bytes));
     if let Some(pin) = &m.sha256 {
@@ -463,34 +465,107 @@ fn log_hash(label: &str, data: &[u8]) {
     ktseprintln!("{} sha256={}", label, hex::encode(sha256!(data)));
 }
 
+/// A TCP connection for the shared HTTP client.
+struct TcpConn(TcpStream);
+
+/// Connect and receive timeouts: a metadata service or mirror that stops answering fails the
+/// request instead of hanging the boot (stage0 uses the same per-operation budget).
+const NET_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn io_err(e: std::io::Error) -> HttpError {
+    HttpError::Transport(e.to_string())
+}
+
+impl Stream for TcpConn {
+    fn send(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        self.0.write_all(data).map_err(io_err)
+    }
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        let mut buf = vec![0u8; 32 * 1024];
+        match self.0.read(&mut buf) {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+            Err(e) => Err(io_err(e)),
+        }
+    }
+}
+
+/// Connects over `std::net`: the system resolver, then each resolved address in turn.
+struct TcpConnector;
+
+impl Connector for TcpConnector {
+    type Stream = TcpConn;
+    fn connect(&mut self, host: &str, port: u16) -> Result<TcpConn, HttpError> {
+        let mut last = HttpError::Transport(format!("{host}: no address"));
+        for addr in (host, port).to_socket_addrs().map_err(io_err)? {
+            match TcpStream::connect_timeout(&addr, NET_TIMEOUT) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(NET_TIMEOUT)).map_err(io_err)?;
+                    s.set_write_timeout(Some(NET_TIMEOUT)).map_err(io_err)?;
+                    return Ok(TcpConn(s));
+                }
+                Err(e) => last = io_err(e),
+            }
+        }
+        Err(last)
+    }
+}
+
+/// The system clock, for certificate validity.
+#[derive(Debug)]
+struct SystemClock;
+
+impl TimeProvider for SystemClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(UnixTime::since_unix_epoch(since))
+    }
+}
+
+fn http_err(e: HttpError) -> anyhow::Error {
+    anyhow!("{e}")
+}
+
+/// The shared HTTP/1.1 + TLS 1.3 client (lockboot-http, the same code stage0 runs).
 fn http_client() -> Result<Client> {
-    // Install rustls-rustcrypto as the default crypto provider (only needs to be done once)
-    let _ = CryptoProvider::install_default(rustls_rustcrypto::provider());
-    Client::builder()
-        .use_rustls_tls()
-        .build()
-        .context("Failed to build HTTP client")
+    Client::new("stage1", Arc::new(SystemClock)).map_err(http_err)
+}
+
+/// One request; the response body whatever the status (the metadata services).
+fn request(
+    client: &Client,
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    Ok(client
+        .request(&mut TcpConnector, method, url, headers)
+        .map_err(http_err)?
+        .body)
 }
 
 /// Try to fetch user-data from AWS EC2 IMDSv2
 fn try_fetch_ec2(client: &Client) -> Result<ParsedData> {
     // IMDSv2: First, obtain a session token
-    let token = client
-        .put(EC2_TOKEN_URL)
-        .header("X-aws-ec2-metadata-token-ttl-seconds", "21600") // 6 hours
-        .send()
-        .context("Failed to obtain IMDSv2 session token")?
-        .text()
-        .context("Failed to read IMDSv2 token response")?;
+    let token = request(
+        client,
+        Method::Put,
+        EC2_TOKEN_URL,
+        &[("X-aws-ec2-metadata-token-ttl-seconds", "21600")], // 6 hours
+    )
+    .context("Failed to obtain IMDSv2 session token")?;
+    let token = String::from_utf8_lossy(&token).into_owned();
     // IMDSv2: Use the token to fetch user-data
-    let body = client
-        .get(EC2_METADATA_URL)
-        .header("X-aws-ec2-metadata-token", &token)
-        .send()
-        .context("Failed to fetch EC2 user-data")?
-        .bytes()
-        .context("Failed to read EC2 user-data response")?
-        .to_vec();
+    let body = request(
+        client,
+        Method::Get,
+        EC2_METADATA_URL,
+        &[("X-aws-ec2-metadata-token", &token)],
+    )
+    .context("Failed to fetch EC2 user-data")?;
     log_hash(EC2_METADATA_URL, &body);
     parse_json_to_config(body)
 }
@@ -498,14 +573,13 @@ fn try_fetch_ec2(client: &Client) -> Result<ParsedData> {
 /// Try to fetch user-data from GCP metadata service
 /// See: https://cloud.google.com/compute/docs/storing-retrieving-metadata
 fn try_fetch_gcp(client: &Client) -> Result<ParsedData> {
-    let body = client
-        .get(GCP_METADATA_URL)
-        .header("Metadata-Flavor", "Google")
-        .send()
-        .context("Failed to fetch GCP user-data")?
-        .bytes()
-        .context("Failed to read GCP user-data response")?
-        .to_vec();
+    let body = request(
+        client,
+        Method::Get,
+        GCP_METADATA_URL,
+        &[("Metadata-Flavor", "Google")],
+    )
+    .context("Failed to fetch GCP user-data")?;
     log_hash(GCP_METADATA_URL, &body);
     parse_json_to_config(body)
 }
@@ -514,16 +588,17 @@ fn try_fetch_gcp(client: &Client) -> Result<ParsedData> {
 /// See: https://learn.microsoft.com/en-us/azure/virtual-machines/instance-metadata-service?tabs=linux#get-user-data
 /// See: https://learn.microsoft.com/en-us/azure/virtual-machines/user-data
 fn try_fetch_azure(client: &Client) -> Result<ParsedData> {
-    let body = client
-        .get(AZURE_METADATA_URL)
-        .header("Metadata", "true")
-        .send()
-        .context("Failed to fetch Azure user-data")?
-        .text()
-        .context("Failed to read Azure user-data response")?;
+    let body = request(
+        client,
+        Method::Get,
+        AZURE_METADATA_URL,
+        &[("Metadata", "true")],
+    )
+    .context("Failed to fetch Azure user-data")?;
+    let body = String::from_utf8_lossy(&body);
     // Azure returns base64-encoded data, so decode it
     let decoded = STANDARD
-        .decode(&body)
+        .decode(body.as_bytes())
         .context("Failed to decode base64-encoded Azure user-data")?;
     log_hash(AZURE_METADATA_URL, &decoded);
     let parsed = parse_json_to_config(decoded)?;
@@ -539,17 +614,13 @@ fn fetch_cloud_metadata() -> Result<ParsedData> {
         .context("Failed to fetch metadata from any cloud provider (tried EC2, GCP, Azure)")
 }
 
-fn download_binary(url: &str) -> Result<Bytes> {
-    let client = http_client()?;
-    // reqwest already owns the body as `Bytes`; hand it back as-is (no extra copy).
-    let binary_data = client
-        .get(url)
-        .send()
-        .context("Failed to download binary")?
-        .error_for_status()
-        .context("Server returned an error status")?
-        .bytes()
-        .context("Failed to read binary data")?;
+/// GET `url` (following redirects) and require a 2xx response. Any host may serve the bytes:
+/// they are admitted by pin or signature afterwards.
+fn download_binary(url: &str) -> Result<Vec<u8>> {
+    let binary_data = http_client()?
+        .get(&mut TcpConnector, url)
+        .map_err(http_err)
+        .context("Failed to download binary")?;
     log_hash(url, &binary_data);
     Ok(binary_data)
 }
