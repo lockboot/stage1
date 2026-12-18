@@ -9,7 +9,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_sign::{pem_from_seed, pubkey_b64_from_seed, sha256_hex, sign, Domain};
-use metadata::{ArchConfig, Entry, ManifestRef, Payload, Profile, StageConfig, UrlList, UserData};
+use metadata::{ArchConfig, Entry, ManifestRef, Payload, StageConfig, UrlList, UserData};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -278,8 +278,8 @@ fn create(a: CreateArgs) -> Result<()> {
         .map(|b| b.trim_end_matches('/').to_string())
         .collect();
     for b in &bases {
-        if !b.starts_with("http://") {
-            bail!("--base-url must be http:// (stage0 admits the UKI over plain HTTP; integrity is the pin, not TLS): {b}");
+        if !(b.starts_with("http://") || b.starts_with("https://")) {
+            bail!("--base-url must be http:// or https:// (integrity is the pin, not the transport): {b}");
         }
     }
     let arch_dir = a.out.join(&a.arch);
@@ -357,12 +357,12 @@ fn create(a: CreateArgs) -> Result<()> {
         (direct_entry(uki_payload), direct_entry(stage2_payload))
     };
 
-    // Fail early on a bad config, in the profile each hop will actually be checked under.
+    // Fail early on a bad config.
     uki_entry
-        .validate(Profile::Stage0)
+        .validate()
         .map_err(|m| anyhow!("_stage1 entry invalid: {m}"))?;
     stage2_entry
-        .validate(Profile::Stage1)
+        .validate()
         .map_err(|m| anyhow!("_stage2 entry invalid: {m}"))?;
 
     let ud_path = a.out.join("user-data.json");
@@ -416,8 +416,8 @@ fn validate(path: &Path) -> Result<()> {
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let ud: UserData = serde_json::from_str(&text).context("parsing user-data JSON")?;
     let mut errors = Vec::new();
-    check_stage(&ud.stage1, Profile::Stage0, "_stage1", &mut errors);
-    check_stage(&ud.stage2, Profile::Stage1, "_stage2", &mut errors);
+    check_stage(&ud.stage1, "_stage1", &mut errors);
+    check_stage(&ud.stage2, "_stage2", &mut errors);
     if ud.stage1.is_none() && ud.stage2.is_none() {
         errors.push("document has neither _stage1 nor _stage2".to_string());
     }
@@ -432,16 +432,11 @@ fn validate(path: &Path) -> Result<()> {
     }
 }
 
-fn check_stage(
-    stage: &Option<StageConfig>,
-    profile: Profile,
-    name: &str,
-    errors: &mut Vec<String>,
-) {
+fn check_stage(stage: &Option<StageConfig>, name: &str, errors: &mut Vec<String>) {
     let Some(s) = stage else { return };
     for (arch, entry) in [("x86_64", &s.x86_64), ("aarch64", &s.aarch64)] {
         if let Some(e) = entry {
-            if let Err(m) = e.validate(profile) {
+            if let Err(m) = e.validate() {
                 errors.push(format!("{name}.{arch}: {m}"));
             }
         }

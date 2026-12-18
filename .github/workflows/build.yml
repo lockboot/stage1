@@ -89,10 +89,12 @@ jobs:
           for arch in x86_64 aarch64; do
             mkdir -p "contents/$arch" && unzip -q "uki-$arch.zip" -d "contents/$arch"
             cp "contents/$arch/lockboot-deploy" "lockboot-deploy-$arch-linux-musl"
+            cp "contents/$arch/linux.efi" "linux-$arch.efi"
           done
           {
             sha256sum uki-x86_64.zip uki-aarch64.zip
             sha256sum lockboot-deploy-x86_64-linux-musl lockboot-deploy-aarch64-linux-musl
+            sha256sum linux-x86_64.efi linux-aarch64.efi
             (cd contents && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
           } > subjects.sha256
           cat subjects.sha256
@@ -109,12 +111,16 @@ jobs:
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           tag_name: ${{ github.ref_name }}
-          # The deploy tool also ships standalone, so a user fetches just the binary for their host.
+          # The deploy tool also ships standalone, so a user fetches just the binary for their host;
+          # so does the UKI, so a _stage1 entry can point stage0 straight at the release asset
+          # (https://github.com/lockboot/stage1/releases/download/<tag>/linux-<arch>.efi).
           files: |
             uki-x86_64.zip
             uki-aarch64.zip
             lockboot-deploy-x86_64-linux-musl
             lockboot-deploy-aarch64-linux-musl
+            linux-x86_64.efi
+            linux-aarch64.efi
           draft: true
           prerelease: true
           generate_release_notes: true
