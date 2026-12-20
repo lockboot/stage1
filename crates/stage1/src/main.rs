@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use lockboot_http::{
-    Client, Connector, Error as HttpError, Method, Stream, TimeProvider, UnixTime,
+    Client, Connector, Error as HttpError, Method, Sink, Stream, TimeProvider, UnixTime,
 };
 use metadata::{Admit, ArchConfig, Entry, ManifestRef, UrlList, UserData};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::sync::Arc;
 use std::thread;
@@ -181,17 +181,17 @@ fn parse_json_to_config(data: Vec<u8>) -> Result<ParsedData> {
 
 /// Quote the pre-exec PCR state, binding the about-to-run binary via extra_data (PCR 14
 /// does not yet contain it). Code only — config is deliberately not bound.
-fn generate_pre_execution_attestation(binary_data: &[u8]) -> Result<()> {
+fn generate_pre_execution_attestation(binary_sha256: &[u8; 32]) -> Result<()> {
     let path = format!("{}/stage1.attest", TMP_DIR);
-    let contents = tpm::attest(&sha256!(binary_data), &bootdisk::boot_disk()?)?;
+    let contents = tpm::attest(binary_sha256, &bootdisk::boot_disk()?)?;
     fs::write(&path, contents).context(format!("Failed to write attestation to {}", &path))?;
     Ok(())
 }
 
 /// Extend PCR 14 with the stage2 binary hash — the only thing stage1 measures.
-fn extend_pcrs(binary_data: &[u8]) -> Result<()> {
+fn extend_pcrs(binary_sha256: &[u8; 32]) -> Result<()> {
     let mut tpm = Tpm::open()?;
-    tpm.pcr_extend(PCR_BINARY, &sha256!(binary_data))?;
+    tpm.pcr_extend(PCR_BINARY, binary_sha256)?;
     Ok(())
 }
 
@@ -245,7 +245,7 @@ fn fetch_signed_args(
 
 /// Try each payload URL until one downloads and admits (mirrors are safe — every
 /// candidate must still pass the same pin/signature).
-fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)> {
+fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Staged, Option<Vec<String>>)> {
     let mut last: Option<anyhow::Error> = None;
     for url in urls {
         match admit_from(url, mode) {
@@ -259,14 +259,19 @@ fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Vec<u8>, Option<Vec<S
     Err(last.unwrap_or_else(|| anyhow!("no payload url provided")))
 }
 
-/// Download one payload candidate and run admission control (a GATE — never measured).
-fn admit_from(url: &str, mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)> {
-    let binary = download_binary(url)?;
-    let hash = hex::encode(sha256!(&binary));
+/// Download one payload candidate into a sealed memfd and run admission control on its digest
+/// (a GATE — never measured).
+fn admit_from(url: &str, mode: &Admit) -> Result<(Staged, Option<Vec<String>>)> {
+    let staged = download_to_memfd(url)?;
+    let hash = hex::encode(staged.sha256);
     let mut signed_args = None;
     match mode {
         Admit::Sha256(expected) => {
-            verify_checksum(&binary, expected)?;
+            if !hash.eq_ignore_ascii_case(expected) {
+                return Err(anyhow!(
+                    "SHA256 checksum mismatch!\nExpected: {expected}\nActual:   {hash}"
+                ));
+            }
             ktseprintln!("verified: sha256:{hash} (sha256 pin)");
         }
         Admit::Ed25519 {
@@ -280,10 +285,10 @@ fn admit_from(url: &str, mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)>
                 None => vec![format!("{url}.sig")],
             };
             let signature = download_first(&sig_urls)?;
-            ed25519_sign::verify(
+            ed25519_sign::verify_digest(
                 pubkey,
                 ed25519_sign::Domain::Stage2Payload,
-                &binary,
+                &staged.sha256,
                 &signature,
             )
             .map_err(|m| anyhow!("ed25519 verification failed: {m}"))?;
@@ -293,18 +298,18 @@ fn admit_from(url: &str, mode: &Admit) -> Result<(Vec<u8>, Option<Vec<String>>)>
             }
         }
     }
-    Ok((binary, signed_args))
+    Ok((staged, signed_args))
 }
 
 fn stage2(parsed: ParsedData) -> Result<()> {
-    let (binary_data, args, stdin_config) = resolve_payload(&parsed.raw_json)?;
+    let (staged, args, stdin_config) = resolve_payload(&parsed.raw_json)?;
 
     if is_root() {
-        generate_pre_execution_attestation(&binary_data)?;
-        extend_pcrs(&binary_data)?;
+        generate_pre_execution_attestation(&staged.sha256)?;
+        extend_pcrs(&staged.sha256)?;
     }
 
-    execute_binary(&binary_data, &args, &stdin_config)?;
+    execute_binary(&staged.fd, &args, &stdin_config)?;
     Ok(())
 }
 
@@ -316,7 +321,7 @@ fn stage2(parsed: ParsedData) -> Result<()> {
 /// (with its resolved hash); a repeated (url,hash) is a cycle and fails closed. Returns the payload
 /// bytes, its argv, and the JSON handed to stage2 on stdin (the merged doc, or — when no manifest was
 /// resolved — the received bytes byte-for-byte).
-fn resolve_payload(raw_json: &[u8]) -> Result<(Vec<u8>, Vec<String>, Vec<u8>)> {
+fn resolve_payload(raw_json: &[u8]) -> Result<(Staged, Vec<String>, Vec<u8>)> {
     let arch = if cfg!(target_arch = "aarch64") {
         "aarch64"
     } else {
@@ -625,16 +630,44 @@ fn download_binary(url: &str) -> Result<Vec<u8>> {
     Ok(binary_data)
 }
 
-fn verify_checksum(data: &[u8], expected_hex: &str) -> Result<()> {
-    let actual_hex = hex::encode(sha256!(data));
-    if actual_hex.to_lowercase() != expected_hex.to_lowercase() {
-        return Err(anyhow!(
-            "SHA256 checksum mismatch!\nExpected: {}\nActual:   {}",
-            expected_hex,
-            actual_hex
-        ));
+/// An admitted-or-candidate stage2 payload: a sealed executable memfd and the sha256 of exactly
+/// the bytes in it.
+struct Staged {
+    fd: OwnedFd,
+    sha256: [u8; 32],
+}
+
+/// Body sink that writes into a memfd and hashes the same bytes as it goes. Only this process
+/// holds the fd until it is sealed, so the digest is of exactly what the memfd contains.
+struct MemfdSink {
+    fd: RawFd,
+    hasher: Sha256,
+}
+
+impl Sink for MemfdSink {
+    fn write(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        write_all_fd(self.fd, data).map_err(|e| HttpError::Sink(format!("memfd: {e}")))?;
+        self.hasher.update(data);
+        Ok(())
     }
-    Ok(())
+}
+
+/// Stream `url` straight into a new executable memfd (no intermediate buffer), then seal it.
+/// The payload is held in memory once, as the file stage2 is exec'd from.
+fn download_to_memfd(url: &str) -> Result<Staged> {
+    let fd = create_memfd("stage2", /*exec=*/ true)?;
+    let mut sink = MemfdSink {
+        fd: fd.as_raw_fd(),
+        hasher: Sha256::new(),
+    };
+    http_client()?
+        .get_into(&mut TcpConnector, url, &mut sink)
+        .map_err(http_err)
+        .context("Failed to download binary")?;
+    let sha256 = <[u8; 32]>::from(sink.hasher.finalize());
+    seal_memfd(&fd)?;
+    ktseprintln!("{url} sha256={}", hex::encode(sha256));
+    Ok(Staged { fd, sha256 })
 }
 
 // Linux 6.3+: ask for an executable memfd explicitly (hardened kernels default new
@@ -642,10 +675,8 @@ fn verify_checksum(data: &[u8], expected_hex: &str) -> Result<()> {
 // without it. Kept local because older libc releases don't export the constant.
 const MFD_EXEC: libc::c_uint = 0x0010;
 
-/// Stage bytes into an anonymous in-memory file (never a named path). When `seal`, the
-/// contents are made immutable (F_SEAL_WRITE) so they cannot change after this returns;
-/// when `exec`, the file is created executable.
-fn make_memfd(name: &str, data: &[u8], seal: bool, exec: bool) -> Result<OwnedFd> {
+/// A new anonymous in-memory file (never a named path), sealable; executable when `exec`.
+fn create_memfd(name: &str, exec: bool) -> Result<OwnedFd> {
     let cname = CString::new(name).expect("memfd name has no interior NUL");
     let base: libc::c_uint = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
     let mut raw =
@@ -657,33 +688,30 @@ fn make_memfd(name: &str, data: &[u8], seal: bool, exec: bool) -> Result<OwnedFd
     if raw < 0 {
         return Err(io::Error::last_os_error()).context("memfd_create");
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
 
+/// Write all of `data` to `fd`.
+fn write_all_fd(fd: RawFd, data: &[u8]) -> io::Result<()> {
     let mut rest = data;
     while !rest.is_empty() {
-        let n = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                rest.as_ptr() as *const libc::c_void,
-                rest.len(),
-            )
-        };
+        let n = unsafe { libc::write(fd, rest.as_ptr() as *const libc::c_void, rest.len()) };
         if n < 0 {
-            return Err(io::Error::last_os_error()).context("write to memfd");
+            return Err(io::Error::last_os_error());
         }
         rest = &rest[n as usize..];
     }
+    Ok(())
+}
 
-    if seal {
-        // No writable mmap is outstanding (we only wrote via write(2)), so F_SEAL_WRITE
-        // takes. SHRINK/GROW/SEAL lock the size and the seal set itself.
-        let seals =
-            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-            return Err(io::Error::last_os_error()).context("F_ADD_SEALS on payload");
-        }
+/// Make the memfd's contents immutable: no writable mmap is outstanding (it is only written via
+/// write(2)), so F_SEAL_WRITE takes. SHRINK/GROW/SEAL lock the size and the seal set itself.
+fn seal_memfd(fd: &OwnedFd) -> Result<()> {
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error()).context("F_ADD_SEALS on payload");
     }
-    Ok(fd)
+    Ok(())
 }
 
 /// Build a NULL-terminated C array from owned CStrings (the CStrings must outlive it).
@@ -699,10 +727,9 @@ fn null_terminated(v: &[CString]) -> Vec<*const libc::c_char> {
 /// (the raw user-data JSON) is delivered on stdin from a second memfd -- a universal
 /// channel that needs no extra-fd convention (which trips up runtimes like Bun/Node
 /// single-file executables) and, being an in-memory file, has no pipe-size limit.
-fn execute_binary(data: &[u8], args: &[String], json_config: &[u8]) -> Result<()> {
-    let exe = make_memfd("stage2", data, /*seal=*/ true, /*exec=*/ true)?;
-
-    let cfg = make_memfd("stage2-config", json_config, false, false)?;
+fn execute_binary(exe: &OwnedFd, args: &[String], json_config: &[u8]) -> Result<()> {
+    let cfg = create_memfd("stage2-config", /*exec=*/ false)?;
+    write_all_fd(cfg.as_raw_fd(), json_config).context("write config memfd")?;
     if unsafe { libc::lseek(cfg.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
         return Err(io::Error::last_os_error()).context("rewind config memfd");
     }

@@ -27,7 +27,7 @@ vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "2d1877b
 # RustCrypto provider, webpki-roots, TLS 1.3 only: no TLS 1.2 compiled in). Replaces reqwest.
 # Pinned to an immutable SHA + a `version` guard, like vaportpm (lockboot/common#1's head until
 # common is tagged; then its release commit).
-lockboot-http = { git = "https://github.com/lockboot/common", rev = "aee4f3408bd4138cfbd60941f748c9aafeb10766", version = "=0.1.0" }
+lockboot-http = { git = "https://github.com/lockboot/common", rev = "7fcd0422b88513421a1f7b5eee58048510f98edd", version = "=0.1.0" }
 
 [profile.release]
 opt-level = "z"     # Optimize for size
