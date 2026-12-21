@@ -5,6 +5,11 @@
 //! merged `user-data.json` carrying `_stage1` (the UKI hop, admitted by stage0) and
 //! `_stage2` (the payload hop, admitted by stage1). Uses the shared `metadata` types (so
 //! what we emit is exactly what the verifiers accept) and the shared `ed25519-sign` signer.
+//!
+//! `manifest` + `user-data` serve the release-manifest layout: an app release carries one
+//! `manifest.json` naming both hops (`_stage1`: the UKI, `_stage2`: the stage2 payload, optionally
+//! `_image`: a detached runtime image) plus its own keys, signed once per hop's domain; the
+//! operator's user-data only points both hops at it.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -40,6 +45,52 @@ enum Cmd {
     },
     /// Edit an existing deployment's user-data.json: add/remove mirror base URLs.
     Modify(ModifyArgs),
+    /// Compose one release manifest naming both hops (and any detached image), signed for both.
+    Manifest(ManifestArgs),
+    /// Emit operator user-data pointing both hops at one release manifest.
+    UserData(UserDataArgs),
+}
+
+#[derive(Args)]
+struct ManifestArgs {
+    /// `ARCH=URL@SOURCE` (repeatable): the stage1 UKI, `_stage1.<arch>.payload`. SOURCE is a file
+    /// to hash, or `sha256:<hex>`.
+    #[arg(long = "stage1", required = true)]
+    stage1: Vec<String>,
+    /// `ARCH=URL@SOURCE` (repeatable): the stage2 payload, `_stage2.<arch>.payload`.
+    #[arg(long = "stage2", required = true)]
+    stage2: Vec<String>,
+    /// `ARCH=URL@image.json` (repeatable): a detached runtime image, `_image.<arch>`: the table
+    /// `mkruntime.sh --detached` writes, plus `url`.
+    #[arg(long = "image")]
+    image: Vec<String>,
+    /// `KEY=FILE` (repeatable): set top-level KEY to the JSON in FILE (e.g. `app=app-config.json`).
+    #[arg(long = "set")]
+    set: Vec<String>,
+    /// ed25519 PKCS#8 PEM: also write `<out>.stage1.sig` and `<out>.stage2.sig` (stage0 verifies
+    /// the manifest under `stage1.manifest`, stage1 under `stage2.manifest`).
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Write the manifest here.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct UserDataArgs {
+    /// The release manifest's URL (repeatable: mirrors, tried in order). Each hop's signature is
+    /// expected next to it, at `<url>.stage1.sig` / `<url>.stage2.sig`.
+    #[arg(long = "manifest-url", required = true)]
+    manifest_url: Vec<String>,
+    /// File holding the release key's base64 public key (as `keygen --pub` writes it).
+    #[arg(long = "pub")]
+    pub_file: PathBuf,
+    /// Architectures to emit (repeatable; default both).
+    #[arg(long, value_parser = ["x86_64", "aarch64"])]
+    arch: Vec<String>,
+    /// Write the user-data here.
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Args)]
@@ -83,7 +134,7 @@ struct CreateArgs {
     /// omitted → pin an exact sha256 of each.
     #[arg(long)]
     key: Option<PathBuf>,
-    /// Mirror base URL (repeatable). http:// only — stage0 has no TLS; integrity is the pin.
+    /// Mirror base URL (repeatable), http:// or https://; integrity is the pin, not the transport.
     /// URLs are composed as `<base>/<arch>/<file>`.
     #[arg(long = "base-url", required = true)]
     base_url: Vec<String>,
@@ -120,6 +171,8 @@ fn main() -> Result<()> {
         Cmd::Create(a) => create(a),
         Cmd::Validate { path } => validate(&path),
         Cmd::Modify(a) => modify(a),
+        Cmd::Manifest(a) => manifest(a),
+        Cmd::UserData(a) => user_data(a),
     }
 }
 
@@ -534,6 +587,150 @@ fn url_path(u: &str) -> &str {
     }
 }
 
+/// Split `ARCH=REST` and check ARCH.
+fn split_arch(spec: &str) -> Result<(&str, &str)> {
+    let (arch, rest) = spec
+        .split_once('=')
+        .ok_or_else(|| anyhow!("{spec:?}: expected ARCH=..."))?;
+    if arch != "x86_64" && arch != "aarch64" {
+        bail!("{spec:?}: arch must be x86_64 or aarch64");
+    }
+    Ok((arch, rest))
+}
+
+/// Split `URL@SOURCE` at the last `@`.
+fn split_source(spec: &str) -> Result<(&str, &str)> {
+    spec.rsplit_once('@')
+        .ok_or_else(|| anyhow!("{spec:?}: expected URL@SOURCE"))
+}
+
+/// `ARCH=URL@SOURCE` -> (arch, a sha256-pinned payload entry). SOURCE: `sha256:<hex>` or a file.
+fn pinned_entry(spec: &str) -> Result<(String, Value)> {
+    let (arch, rest) = split_arch(spec)?;
+    let (url, source) = split_source(rest)?;
+    let sha256 = match source.strip_prefix("sha256:") {
+        Some(hex) => hex.to_ascii_lowercase(),
+        None => sha256_hex(&fs::read(source).with_context(|| format!("reading {source}"))?),
+    };
+    let entry = direct_entry(Payload {
+        url: UrlList(vec![url.to_string()]),
+        sha256: Some(sha256),
+        ed25519: None,
+        sig_url: None,
+        args: None,
+        args_url: None,
+        args_sig_url: None,
+    });
+    entry.validate().map_err(|m| anyhow!("{spec:?}: {m}"))?;
+    Ok((arch.to_string(), serde_json::to_value(&entry)?))
+}
+
+/// Compose the release manifest and, with `--key`, sign it once per hop's domain.
+fn manifest(a: ManifestArgs) -> Result<()> {
+    let mut doc = Map::new();
+    for (key, specs) in [("_stage1", &a.stage1), ("_stage2", &a.stage2)] {
+        let mut per_arch = Map::new();
+        for spec in specs {
+            let (arch, entry) = pinned_entry(spec)?;
+            per_arch.insert(arch, entry);
+        }
+        doc.insert(key.to_string(), Value::Object(per_arch));
+    }
+    if !a.image.is_empty() {
+        let mut per_arch = Map::new();
+        for spec in &a.image {
+            let (arch, rest) = split_arch(spec)?;
+            let (url, table) = split_source(rest)?;
+            let mut img: Value = serde_json::from_str(
+                &fs::read_to_string(table).with_context(|| format!("reading {table}"))?,
+            )
+            .with_context(|| format!("parsing {table}"))?;
+            img.as_object_mut()
+                .ok_or_else(|| anyhow!("{table}: expected a JSON object"))?
+                .insert("url".into(), Value::String(url.to_string()));
+            per_arch.insert(arch.to_string(), img);
+        }
+        doc.insert("_image".into(), Value::Object(per_arch));
+    }
+    for spec in &a.set {
+        let (key, file) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--set {spec:?}: expected KEY=FILE"))?;
+        if doc.contains_key(key) {
+            bail!("--set {key}: already set");
+        }
+        let v: Value = serde_json::from_str(
+            &fs::read_to_string(file).with_context(|| format!("reading {file}"))?,
+        )
+        .with_context(|| format!("parsing {file}"))?;
+        doc.insert(key.to_string(), v);
+    }
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&Value::Object(doc))?);
+    fs::write(&a.out, &bytes).with_context(|| format!("writing {}", a.out.display()))?;
+    println!("wrote {}", a.out.display());
+    if let Some(key) = &a.key {
+        let pem =
+            fs::read_to_string(key).with_context(|| format!("reading key {}", key.display()))?;
+        for (domain, suffix) in [
+            (Domain::Stage1Manifest, "stage1.sig"),
+            (Domain::Stage2Manifest, "stage2.sig"),
+        ] {
+            let s = sign(&pem, domain, bytes.as_bytes())?;
+            let path = PathBuf::from(format!("{}.{suffix}", a.out.display()));
+            fs::write(&path, &s.signature)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!(
+                "signed [{}] -> {} (pubkey {})",
+                domain.tag(),
+                path.display(),
+                s.pubkey_b64
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The operator document: per hop, the manifest URL(s), that hop's signature URL(s) and the key.
+fn user_data(a: UserDataArgs) -> Result<()> {
+    let pubkey = fs::read_to_string(&a.pub_file)
+        .with_context(|| format!("reading {}", a.pub_file.display()))?
+        .trim()
+        .to_string();
+    let arches = if a.arch.is_empty() {
+        vec!["x86_64".to_string(), "aarch64".to_string()]
+    } else {
+        a.arch
+    };
+    let hop = |n: &str| -> StageConfig {
+        let entry = || ArchConfig {
+            entry: Entry::Manifest(ManifestRef {
+                url: UrlList(a.manifest_url.clone()),
+                ed25519: pubkey.clone(),
+                sig_url: Some(UrlList(
+                    a.manifest_url
+                        .iter()
+                        .map(|u| format!("{u}.{n}.sig"))
+                        .collect(),
+                )),
+                sha256: None,
+            }),
+            resolved_manifests: Vec::new(),
+        };
+        StageConfig {
+            x86_64: arches.iter().any(|x| x == "x86_64").then(entry),
+            aarch64: arches.iter().any(|x| x == "aarch64").then(entry),
+        }
+    };
+    // validate() below checks the emitted document against the admission rules.
+    let ud = UserData {
+        stage1: Some(hop("stage1")),
+        stage2: Some(hop("stage2")),
+    };
+    fs::write(&a.out, format!("{}\n", serde_json::to_string_pretty(&ud)?))
+        .with_context(|| format!("writing {}", a.out.display()))?;
+    validate(&a.out)
+}
+
 fn doc_path(p: &Path) -> PathBuf {
     if p.is_dir() {
         p.join("user-data.json")
@@ -660,6 +857,86 @@ mod tests {
         };
         assert!(p.sha256.is_some());
         assert_eq!(p.args.unwrap(), vec!["--serve", "0.0.0.0:8080"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `manifest` + `user-data`: one manifest naming both hops, a detached image and an app key,
+    /// signed once per hop's domain; the operator doc points both hops at it.
+    #[test]
+    fn release_manifest_and_user_data() {
+        let dir = std::env::temp_dir().join(format!("deploy-test-r-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("loader"), b"fake loader").unwrap();
+        fs::write(dir.join("key.pem"), test_pem()).unwrap();
+        fs::write(
+            dir.join("image.json"),
+            br#"{"root_hash":"ab","data_blocks":3}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("app.json"), br#"{"port":8080}"#).unwrap();
+        let uki_sha = "11".repeat(32);
+        let out = dir.join("manifest.json");
+        let p = |f: &str| dir.join(f).display().to_string();
+
+        manifest(ManifestArgs {
+            stage1: vec![format!(
+                "x86_64=https://h/linux-x86_64.efi@sha256:{uki_sha}"
+            )],
+            stage2: vec![format!(
+                "x86_64=https://h/stage2-loader-x86_64@{}",
+                p("loader")
+            )],
+            image: vec![format!(
+                "x86_64=https://h/rootfs-x86_64.img@{}",
+                p("image.json")
+            )],
+            set: vec![format!("app={}", p("app.json"))],
+            key: Some(dir.join("key.pem")),
+            out: out.clone(),
+        })
+        .unwrap();
+
+        let bytes = fs::read(&out).unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["_stage1"]["x86_64"]["payload"]["sha256"], uki_sha);
+        assert_eq!(
+            doc["_stage2"]["x86_64"]["payload"]["sha256"],
+            sha256_hex(b"fake loader")
+        );
+        assert_eq!(
+            doc["_image"]["x86_64"]["url"],
+            "https://h/rootfs-x86_64.img"
+        );
+        assert_eq!(doc["_image"]["x86_64"]["data_blocks"], 3);
+        assert_eq!(doc["app"]["port"], 8080);
+
+        // One signature per hop's domain; neither verifies in the other role.
+        let pk = pubkey_b64_from_seed(&[7u8; 32]);
+        let s1 = fs::read(format!("{}.stage1.sig", out.display())).unwrap();
+        let s2 = fs::read(format!("{}.stage2.sig", out.display())).unwrap();
+        assert!(ed25519_sign::verify(&pk, Domain::Stage1Manifest, &bytes, &s1).is_ok());
+        assert!(ed25519_sign::verify(&pk, Domain::Stage2Manifest, &bytes, &s2).is_ok());
+        assert!(ed25519_sign::verify(&pk, Domain::Stage2Manifest, &bytes, &s1).is_err());
+
+        fs::write(dir.join("release.pub.b64"), format!("{pk}\n")).unwrap();
+        let ud = dir.join("user-data.json");
+        user_data(UserDataArgs {
+            manifest_url: vec!["https://h/manifest.json".into()],
+            pub_file: dir.join("release.pub.b64"),
+            arch: vec![],
+            out: ud.clone(),
+        })
+        .unwrap();
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&ud).unwrap()).unwrap();
+        for (hop, sig) in [("_stage1", "stage1"), ("_stage2", "stage2")] {
+            for arch in ["x86_64", "aarch64"] {
+                let m = &doc[hop][arch]["manifest"];
+                assert_eq!(m["url"], "https://h/manifest.json");
+                assert_eq!(m["sig_url"], format!("https://h/manifest.json.{sig}.sig"));
+                assert_eq!(m["ed25519"], pk);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

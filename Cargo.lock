@@ -681,7 +681,7 @@ checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 [[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=aee4f3408bd4138cfbd60941f748c9aafeb10766#aee4f3408bd4138cfbd60941f748c9aafeb10766"
+source = "git+https://github.com/lockboot/common?rev=7fcd0422b88513421a1f7b5eee58048510f98edd#7fcd0422b88513421a1f7b5eee58048510f98edd"
 dependencies = [
  "getrandom",
  "rustls",

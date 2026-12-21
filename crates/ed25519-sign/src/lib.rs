@@ -70,11 +70,15 @@ impl core::str::FromStr for Domain {
 /// length regardless of `message` size. For a payload the second half equals the content digest
 /// that admission computes on download and pins in sha256 mode.
 fn preimage(domain: Domain, message: &[u8]) -> [u8; 64] {
+    preimage_of_digest(domain, &Sha256::digest(message).into())
+}
+
+/// [`preimage`] from the message's sha256, for a caller that hashed it while streaming.
+fn preimage_of_digest(domain: Domain, msg: &[u8; 32]) -> [u8; 64] {
     let dom: [u8; 32] = Sha256::digest(domain.tag().as_bytes()).into();
-    let msg: [u8; 32] = Sha256::digest(message).into();
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(&dom);
-    out[32..].copy_from_slice(&msg);
+    out[32..].copy_from_slice(msg);
     out
 }
 
@@ -87,6 +91,22 @@ pub fn verify(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), &'static str> {
+    verify_digest(
+        pubkey_b64,
+        domain,
+        &Sha256::digest(message).into(),
+        signature,
+    )
+}
+
+/// [`verify`] given the message's sha256 instead of the message: for a payload hashed as it was
+/// streamed to its destination (the signed preimage only depends on the digest).
+pub fn verify_digest(
+    pubkey_b64: &str,
+    domain: Domain,
+    message_sha256: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), &'static str> {
     let key_bytes = STANDARD
         .decode(pubkey_b64.trim())
         .map_err(|_| "ed25519 pubkey is not valid base64")?;
@@ -95,7 +115,7 @@ pub fn verify(
     let signature =
         Signature::from_slice(signature).map_err(|_| "ed25519 signature wrong length")?;
     public_key
-        .verify(preimage(domain, message), &signature)
+        .verify(preimage_of_digest(domain, message_sha256), &signature)
         .map_err(|_| "ed25519 signature verification failed")
 }
 
@@ -190,6 +210,18 @@ mod tests {
         bad[0] ^= 1;
         assert!(verify(&s.pubkey_b64, Domain::Stage2Payload, msg, &bad).is_err());
         assert!(verify("not-base64!!", Domain::Stage2Payload, msg, &s.signature).is_err());
+    }
+
+    /// Streaming admission verifies from the digest: it must accept exactly what `verify` does.
+    #[test]
+    fn verify_digest_matches_verify() {
+        let msg = b"payload bytes";
+        let s = sign(&pem_from_seed(&[7u8; 32]), Domain::Stage2Payload, msg).unwrap();
+        let d: [u8; 32] = Sha256::digest(msg).into();
+        assert!(verify_digest(&s.pubkey_b64, Domain::Stage2Payload, &d, &s.signature).is_ok());
+        assert!(verify_digest(&s.pubkey_b64, Domain::Stage2Args, &d, &s.signature).is_err());
+        let other: [u8; 32] = Sha256::digest(b"tampered!!!!!").into();
+        assert!(verify_digest(&s.pubkey_b64, Domain::Stage2Payload, &other, &s.signature).is_err());
     }
 
     #[test]
