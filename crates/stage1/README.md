@@ -61,7 +61,7 @@ stage1 < user-data.json
 cat user-data.json | stage1
 ```
 
-stage1 only reads stdin when it is a pipe or a regular file, never the console, so PID 1 never blocks waiting for input. Deployment documents are produced by the separate `deploy` tool (`lockboot-deploy`), not by this binary.
+stage1 only reads stdin when it is a pipe or a regular file, never the console, so PID 1 never blocks waiting for input. Deployment documents are produced by `lockboot-cli` (lockboot/common), not by this binary.
 
 ### 3. Generate TPM Attestation
 
@@ -197,7 +197,7 @@ aws s3 cp target/aarch64-unknown-linux-musl/release/example-stage2 \
 ```
 
 ### 3. Generate the deployment document
-Use the `deploy` tool (`lockboot-deploy`) to hash (or sign) the payloads and emit a `user-data.json` carrying `_stage1` and `_stage2`; see the [repo README](../../README.md#deploy). stage1 does not generate config itself.
+Use `lockboot-cli` (from lockboot/common) to hash (or sign) the payloads and emit a `user-data.json` carrying `_stage1` and `_stage2`; see the [repo README](../../README.md#deploy). stage1 does not generate config itself.
 
 ### 4. Test locally
 ```bash

@@ -5,9 +5,9 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-metadata = { path = "../metadata" }
-ed25519-sign = { path = "../ed25519-sign" }
 lockboot-http = { workspace = true }
+lockboot-metadata = { workspace = true }
+lockboot-sign = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

@@ -2,16 +2,14 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use lockboot_http::{
-    Client, Connector, Error as HttpError, Method, Sink, Stream, TimeProvider, UnixTime,
-};
-use metadata::{Admit, ArchConfig, Entry, ManifestRef, UrlList, UserData};
-use serde_json::Value;
+use lockboot_http::net::{SystemClock, TcpConnector};
+use lockboot_http::{Client, Error as HttpError, Method, Sink};
+use lockboot_metadata::{resolve, substitute, Admit, Arch, Fetch, Stage, UrlList, UserData};
+use lockboot_sign::{verify, verify_digest, Domain};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::sync::Arc;
@@ -195,11 +193,6 @@ fn extend_pcrs(binary_sha256: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Replace `{sha256}` in each URL with the payload's hex digest (content-addressing).
-fn substitute(urls: &[String], hash: &str) -> Vec<String> {
-    urls.iter().map(|u| u.replace("{sha256}", hash)).collect()
-}
-
 /// Download the first URL that responds (fallback across mirrors for resiliency).
 fn download_first(urls: &[String]) -> Result<Vec<u8>> {
     let mut last: Option<anyhow::Error> = None;
@@ -223,20 +216,15 @@ fn fetch_signed_args(
     pubkey: &str,
     payload_hash: &str,
 ) -> Result<Vec<String>> {
-    let args_urls = substitute(&args_url.0, payload_hash);
+    let args_urls = substitute(args_url, payload_hash);
     let args_sig_urls = match args_sig_url {
-        Some(u) => substitute(&u.0, payload_hash),
+        Some(u) => substitute(u, payload_hash),
         None => args_urls.iter().map(|u| format!("{u}.sig")).collect(),
     };
     let args_bytes = download_first(&args_urls)?;
     let signature = download_first(&args_sig_urls)?;
-    ed25519_sign::verify(
-        pubkey,
-        ed25519_sign::Domain::Stage2Args,
-        &args_bytes,
-        &signature,
-    )
-    .map_err(|m| anyhow!("signed args verification failed: {m}"))?;
+    verify(pubkey, Domain::Stage2Args, &args_bytes, &signature)
+        .map_err(|m| anyhow!("signed args verification failed: {m}"))?;
     let args: Vec<String> = serde_json::from_slice(&args_bytes)
         .context("signed args must be a JSON array of strings")?;
     ktseprintln!("args: {} signed (ed25519)", args.len());
@@ -281,17 +269,12 @@ fn admit_from(url: &str, mode: &Admit) -> Result<(Staged, Option<Vec<String>>)> 
             args_sig_url,
         } => {
             let sig_urls = match sig_url {
-                Some(u) => substitute(&u.0, &hash),
+                Some(u) => substitute(u, &hash),
                 None => vec![format!("{url}.sig")],
             };
             let signature = download_first(&sig_urls)?;
-            ed25519_sign::verify_digest(
-                pubkey,
-                ed25519_sign::Domain::Stage2Payload,
-                &staged.sha256,
-                &signature,
-            )
-            .map_err(|m| anyhow!("ed25519 verification failed: {m}"))?;
+            verify_digest(pubkey, Domain::Stage2Payload, &staged.sha256, &signature)
+                .map_err(|m| anyhow!("ed25519 verification failed: {m}"))?;
             ktseprintln!("verified: sha256:{hash} (ed25519 key:{pubkey})");
             if let Some(au) = args_url {
                 signed_args = Some(fetch_signed_args(au, args_sig_url.as_ref(), pubkey, &hash)?);
@@ -313,222 +296,40 @@ fn stage2(parsed: ParsedData) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `_stage2.<arch>` to a concrete payload and admit it. The entry is a discriminated union:
-/// a `payload` is admitted directly (sha256 pin or ed25519-signed, + signed args); a `manifest` is
-/// fetched, verified against its pinned key, **deep-merged into the doc at the top level**, and the
-/// merged entry re-evaluated — a loop that follows a chain of signed manifests (per-hop key
-/// delegation) until it reaches a payload. Each hop is recorded in `_stage2.<arch>.resolved_manifests`
-/// (with its resolved hash); a repeated (url,hash) is a cycle and fails closed. Returns the payload
-/// bytes, its argv, and the JSON handed to stage2 on stdin (the merged doc, or — when no manifest was
-/// resolved — the received bytes byte-for-byte).
+/// The resolver's network and log. Errors are strings so a cause chain is logged whole.
+struct Net;
+
+impl Fetch for Net {
+    type Error = String;
+    fn fetch(&mut self, url: &str) -> Result<Vec<u8>, String> {
+        download_binary(url).map_err(|e| format!("{e:#}"))
+    }
+    fn log(&mut self, msg: std::fmt::Arguments<'_>) {
+        ktseprintln!("{msg}");
+    }
+}
+
+/// Resolve `_stage2.<arch>` to a concrete payload (following signed manifests, see
+/// lockboot-metadata) and admit it. Returns the payload, its argv, and the JSON handed to stage2 on
+/// stdin (the merged doc, or, when no manifest was resolved, the received bytes unchanged).
 fn resolve_payload(raw_json: &[u8]) -> Result<(Staged, Vec<String>, Vec<u8>)> {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x86_64"
-    };
-    let mut doc: Value = serde_json::from_slice(raw_json).context("re-parse user-data")?;
-    // Verifier-authoritative resolution history (a signed manifest cannot forge or erase it).
-    let mut history: Vec<ManifestRef> = Vec::new();
-
-    loop {
-        let entry_val = doc
-            .get("_stage2")
-            .and_then(|s| s.get(arch))
-            .ok_or_else(|| anyhow!("no _stage2 config for this architecture"))?;
-        let ac: ArchConfig = serde_json::from_value(entry_val.clone())
-            .map_err(|e| anyhow!("invalid _stage2 entry: {e}"))?;
-
-        match ac.entry {
-            Entry::Payload(p) => {
-                let mode = p
-                    .admission()
-                    .map_err(|m| anyhow!("invalid _stage2 payload: {m}"))?;
-                let (binary, signed_args) = admit_payload(&p.url.0, &mode)?;
-                let args = signed_args.or(p.args).unwrap_or_default();
-                let stdin = if history.is_empty() {
-                    raw_json.to_vec() // no manifest resolved: pass the received doc through unchanged
-                } else {
-                    // Stamp the authoritative history over the arch entry, then serialize.
-                    set_resolved_manifests(&mut doc, arch, &history)?;
-                    serde_json::to_vec(&doc).context("re-serialize merged user-data")?
-                };
-                return Ok((binary, args, stdin));
-            }
-            Entry::Manifest(m) => {
-                m.validate()
-                    .map_err(|e| anyhow!("invalid _stage2 manifest: {e}"))?;
-                let (murl, bytes, hash) = fetch_manifest(&m)?;
-                if history.iter().any(|r| {
-                    r.sha256.as_deref() == Some(hash.as_str()) && r.url.0 == [murl.clone()]
-                }) {
-                    return Err(anyhow!(
-                        "manifest resolution cycle at {murl} (sha256:{hash})"
-                    ));
-                }
-                history.push(ManifestRef {
-                    url: UrlList(vec![murl]),
-                    ed25519: m.ed25519.clone(),
-                    sig_url: m.sig_url.clone(),
-                    sha256: Some(hash),
-                });
-                // Consume the pointer, then deep-merge the manifest fragment (manifest wins). The
-                // merged entry re-populates with a `payload` (stop) or a fresh `manifest` (delegate).
-                if let Some(e) = doc
-                    .get_mut("_stage2")
-                    .and_then(|s| s.get_mut(arch))
-                    .and_then(Value::as_object_mut)
-                {
-                    e.remove("manifest");
-                }
-                let manifest_doc: Value =
-                    serde_json::from_slice(&bytes).context("manifest is not valid JSON")?;
-                deep_merge(&mut doc, &manifest_doc);
-            }
-        }
-    }
-}
-
-/// Overwrite `_stage2.<arch>.resolved_manifests` with the verifier's authoritative chain, so the
-/// payload sees exactly the manifests that were fetched + verified (a signed manifest cannot inject
-/// its own provenance — we control this key).
-fn set_resolved_manifests(doc: &mut Value, arch: &str, history: &[ManifestRef]) -> Result<()> {
-    let entry = doc
-        .get_mut("_stage2")
-        .and_then(|s| s.get_mut(arch))
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| anyhow!("_stage2.{arch} vanished during resolution"))?;
-    entry.insert("resolved_manifests".into(), serde_json::to_value(history)?);
-    Ok(())
-}
-
-/// Fetch a signed manifest (mirror fallback) and verify its detached signature against the pinned
-/// key. Returns the serving URL, the verified bytes, and their hex sha256.
-fn fetch_manifest(m: &ManifestRef) -> Result<(String, Vec<u8>, String)> {
-    let mut last: Option<anyhow::Error> = None;
-    for url in &m.url.0 {
-        match try_fetch_manifest(m, url) {
-            Ok((bytes, hash)) => return Ok((url.clone(), bytes, hash)),
-            Err(e) => {
-                ktseprintln!("manifest rejected: {url} ({e:#})");
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow!("no manifest url provided")))
-}
-
-fn try_fetch_manifest(m: &ManifestRef, url: &str) -> Result<(Vec<u8>, String)> {
-    let bytes = download_binary(url)?;
-    let hash = hex::encode(sha256!(&bytes));
-    if let Some(pin) = &m.sha256 {
-        if !pin.eq_ignore_ascii_case(&hash) {
-            return Err(anyhow!(
-                "manifest sha256 mismatch: expected {pin}, got {hash}"
-            ));
-        }
-    }
-    let sig_urls = match &m.sig_url {
-        Some(u) => substitute(&u.0, &hash),
-        None => vec![format!("{url}.sig")],
-    };
-    let signature = download_first(&sig_urls)?;
-    ed25519_sign::verify(
-        &m.ed25519,
-        ed25519_sign::Domain::Stage2Manifest,
-        &bytes,
-        &signature,
-    )
-    .map_err(|e| anyhow!("manifest verification failed: {e}"))?;
-    ktseprintln!(
-        "manifest verified: sha256:{hash} (ed25519 key:{})",
-        m.ed25519
-    );
-    Ok((bytes, hash))
-}
-
-/// Recursively merge `overlay` into `base`: two objects merge key-by-key (recursing on shared
-/// keys); anything else (a leaf, or a type mismatch) takes `overlay`. `overlay` (the signed
-/// manifest) therefore wins on every conflict.
-fn deep_merge(base: &mut Value, overlay: &Value) {
-    match (base, overlay) {
-        (Value::Object(b), Value::Object(o)) => {
-            for (k, v) in o {
-                match b.get_mut(k) {
-                    Some(existing) => deep_merge(existing, v),
-                    None => {
-                        b.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (b, o) => *b = o.clone(),
-    }
+    let arch = Arch::current().ok_or_else(|| anyhow!("unsupported architecture"))?;
+    let r =
+        resolve(raw_json, Stage::Stage2, arch, &mut Net).map_err(|e| anyhow!("_stage2: {e}"))?;
+    let (binary, signed_args) = admit_payload(&r.payload.url.0, &r.admit)?;
+    let args = signed_args.or(r.payload.args).unwrap_or_default();
+    Ok((binary, args, r.document))
 }
 
 fn log_hash(label: &str, data: &[u8]) {
     ktseprintln!("{} sha256={}", label, hex::encode(sha256!(data)));
 }
 
-/// A TCP connection for the shared HTTP client.
-struct TcpConn(TcpStream);
-
-/// Connect and receive timeouts: a metadata service or mirror that stops answering fails the
+/// Each connect, send and receive: a metadata service or mirror that stops answering fails the
 /// request instead of hanging the boot (stage0 uses the same per-operation budget).
-const NET_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn io_err(e: std::io::Error) -> HttpError {
-    HttpError::Transport(e.to_string())
-}
-
-impl Stream for TcpConn {
-    fn send(&mut self, data: &[u8]) -> Result<(), HttpError> {
-        self.0.write_all(data).map_err(io_err)
-    }
-    fn recv(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
-        let mut buf = vec![0u8; 32 * 1024];
-        match self.0.read(&mut buf) {
-            Ok(0) => Ok(None),
-            Ok(n) => {
-                buf.truncate(n);
-                Ok(Some(buf))
-            }
-            Err(e) => Err(io_err(e)),
-        }
-    }
-}
-
-/// Connects over `std::net`: the system resolver, then each resolved address in turn.
-struct TcpConnector;
-
-impl Connector for TcpConnector {
-    type Stream = TcpConn;
-    fn connect(&mut self, host: &str, port: u16) -> Result<TcpConn, HttpError> {
-        let mut last = HttpError::Transport(format!("{host}: no address"));
-        for addr in (host, port).to_socket_addrs().map_err(io_err)? {
-            match TcpStream::connect_timeout(&addr, NET_TIMEOUT) {
-                Ok(s) => {
-                    s.set_read_timeout(Some(NET_TIMEOUT)).map_err(io_err)?;
-                    s.set_write_timeout(Some(NET_TIMEOUT)).map_err(io_err)?;
-                    return Ok(TcpConn(s));
-                }
-                Err(e) => last = io_err(e),
-            }
-        }
-        Err(last)
-    }
-}
-
-/// The system clock, for certificate validity.
-#[derive(Debug)]
-struct SystemClock;
-
-impl TimeProvider for SystemClock {
-    fn current_time(&self) -> Option<UnixTime> {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        Some(UnixTime::since_unix_epoch(since))
-    }
-}
+const NET: TcpConnector = TcpConnector {
+    timeout: Duration::from_secs(10),
+};
 
 fn http_err(e: HttpError) -> anyhow::Error {
     anyhow!("{e}")
@@ -547,7 +348,7 @@ fn request(
     headers: &[(&str, &str)],
 ) -> Result<Vec<u8>> {
     Ok(client
-        .request(&mut TcpConnector, method, url, headers)
+        .request(&mut NET.clone(), method, url, headers)
         .map_err(http_err)?
         .body)
 }
@@ -623,7 +424,7 @@ fn fetch_cloud_metadata() -> Result<ParsedData> {
 /// they are admitted by pin or signature afterwards.
 fn download_binary(url: &str) -> Result<Vec<u8>> {
     let binary_data = http_client()?
-        .get(&mut TcpConnector, url)
+        .get(&mut NET.clone(), url)
         .map_err(http_err)
         .context("Failed to download binary")?;
     log_hash(url, &binary_data);
@@ -661,7 +462,7 @@ fn download_to_memfd(url: &str) -> Result<Staged> {
         hasher: Sha256::new(),
     };
     http_client()?
-        .get_into(&mut TcpConnector, url, &mut sink)
+        .get_into(&mut NET.clone(), url, &mut sink)
         .map_err(http_err)
         .context("Failed to download binary")?;
     let sha256 = <[u8; 32]>::from(sink.hasher.finalize());
@@ -772,71 +573,4 @@ fn execute_binary(exe: &OwnedFd, args: &[String], json_config: &[u8]) -> Result<
         "execveat stage2 failed: {}",
         io::Error::last_os_error()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// A resolved manifest is deep-merged into the received doc at the **top level**: the operator's
-    /// unique keys survive, shared objects merge recursively, and the manifest's unique keys (e.g. a
-    /// release-injected `blah`) appear at the top level. After the `manifest` pointer is consumed,
-    /// the manifest supplies the `payload` for the same arch entry.
-    #[test]
-    fn manifest_deep_merges_at_top_level() {
-        // operator entry after the `manifest` key has been consumed (only resolution state left)
-        let mut doc = json!({
-            "_stage1": { "x86_64": { "payload": { "url": "http://h/uki", "sha256": "aa" } } },
-            "_stage2": { "x86_64": {} },
-        });
-        let manifest = json!({
-            "_stage2": { "x86_64": { "payload": { "url": "http://h/stage2", "sha256": "bb", "args": ["--x"] } } },
-            "blah": { "z": 2 },
-        });
-        deep_merge(&mut doc, &manifest);
-        assert_eq!(
-            doc,
-            json!({
-                "_stage1": { "x86_64": { "payload": { "url": "http://h/uki", "sha256": "aa" } } },
-                "_stage2": { "x86_64": { "payload": { "url": "http://h/stage2", "sha256": "bb", "args": ["--x"] } } },
-                "blah": { "z": 2 },
-            })
-        );
-    }
-
-    /// On a genuine leaf conflict the manifest (overlay) wins.
-    #[test]
-    fn manifest_wins_on_conflict() {
-        let mut base =
-            json!({ "_stage2": { "x86_64": { "payload": { "args": ["operator"] } } }, "keep": 1 });
-        deep_merge(
-            &mut base,
-            &json!({ "_stage2": { "x86_64": { "payload": { "args": ["release"] } } } }),
-        );
-        assert_eq!(
-            base,
-            json!({ "_stage2": { "x86_64": { "payload": { "args": ["release"] } } }, "keep": 1 })
-        );
-    }
-
-    /// The verifier stamps the authoritative chain over the arch entry (overwriting any value a
-    /// manifest tried to inject), as a sibling of the union key.
-    #[test]
-    fn resolved_manifests_are_verifier_authoritative() {
-        let mut doc = json!({ "_stage2": { "x86_64": { "payload": { "url": "http://h/p", "sha256": "bb" },
-                                                        "resolved_manifests": [{ "url": "http://evil", "ed25519": "FORGED" }] } } });
-        let history = vec![ManifestRef {
-            url: UrlList(vec!["http://h/m".into()]),
-            ed25519: "REALKEY".into(),
-            sig_url: None,
-            sha256: Some("cc".into()),
-        }];
-        set_resolved_manifests(&mut doc, "x86_64", &history).unwrap();
-        let rm = &doc["_stage2"]["x86_64"]["resolved_manifests"];
-        assert_eq!(rm.as_array().unwrap().len(), 1);
-        assert_eq!(rm[0]["ed25519"], "REALKEY");
-        assert_eq!(rm[0]["url"], "http://h/m");
-        assert_eq!(rm[0]["sha256"], "cc");
-    }
 }

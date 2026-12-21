@@ -11,7 +11,7 @@
 #   STAGE0_BOOT_DISK=<path>   explicit boot.disk (out-of-workspace escape hatch)
 #   TRACE=1                   capture the guest TCP stream to ./stage0-trace.pcap
 
-.PRECIOUS: tools/build-uki/% build/%/stage2 build/%/linux.efi.sig build/%/lockboot-deploy
+.PRECIOUS: tools/build-uki/% build/%/stage2 build/%/linux.efi.sig
 
 all: build
 
@@ -97,7 +97,7 @@ tools/build-uki/%/linux.efi: tools/build-uki/%/busybox tools/build-uki/%/stage1 
 # target/ exists rather than in the host/make context, which may not see the build
 # container's target dir under nested docker (e.g. `act`). `-p stage1` only, in its own cargo
 # invocation: resolver 2 unifies the features of shared dependencies across every package built
-# together for a target, so building the host tools (mkuki, deploy) or anything else alongside
+# together for a target, so building the host tool (mkuki) or anything else alongside
 # would let their dependency features leak into the measured stage1 binary inside the UKI.
 tools/build-uki/%/stage1: docker-build-base
 	mkdir -p tools/build-uki/$*
@@ -175,53 +175,46 @@ STAGE0_BOOT_DISK ?= $(STAGE0_DIR)/build/$*/boot.disk
 # stage0's DNS4 on the _stage1 hop (the _stage2 hop then needs guest DNS).
 SERVE_HOST ?= 10.0.2.1:8000
 
-# The deploy CLI (lockboot-deploy) is the canonical signer + keygen; the tests dogfood it so the
-# exact signing + domain-separation code paths are exercised.
-# Built in the container; a musl static binary that runs there. cargo no-ops when up to date.
-DEPLOY := target/x86_64-unknown-linux-musl/debug/lockboot-deploy
-.PHONY: deploy-bin
-deploy-bin: docker-build-base
-	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) cargo build -p deploy
-
-# The released lockboot-deploy: static musl, one per host arch (a release asset next to the UKI).
-# Its own cargo invocation, like stage1's (see tools/build-uki/%/stage1).
-.PHONY: deploy-x86_64 deploy-aarch64
-deploy-x86_64 deploy-aarch64: deploy-%: build/%/lockboot-deploy
-build/%/lockboot-deploy: docker-build-base
-	mkdir -p build/$*
-	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) \
-		bash -c "rustup target add $*-unknown-linux-musl && cargo build --release --locked -p deploy --target $*-unknown-linux-musl && cp -v target/$*-unknown-linux-musl/release/lockboot-deploy $@"
+# lockboot-cli is the canonical signer + keygen; the tests use it so the exact signing +
+# domain-separation code paths are exercised. Built from the lockboot/common commit Cargo.toml pins,
+# in the container (a musl static binary that runs there); a no-op while that commit is installed.
+COMMON_REV := $(shell sed -n 's/^lockboot-sign = .* rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+CLI := build/tools/bin/lockboot-cli
+.PHONY: cli
+cli: docker-build-base
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) cargo install --quiet --locked --root build/tools \
+		--git https://github.com/lockboot/common --rev $(COMMON_REV) lockboot-cli
 
 # ed25519 release key for SIGN=1 (signed-mode admission). stage0 only ever sees the public half,
 # pinned in the _stage1 doc; the private key signs the UKI. Generated in the build container
-# (gitignored under build/keys) by `lockboot-deploy keygen`.
-build/keys/release.pem: docker-build-base | deploy-bin
+# (gitignored under build/keys) by `lockboot-cli keygen`.
+build/keys/release.pem: docker-build-base | cli
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c "\
 		mkdir -p build/keys && \
-		$(DEPLOY) keygen --out build/keys/release.pem --pub build/keys/release.pub.b64"
+		$(CLI) keygen --out build/keys/release.pem --pub build/keys/release.pub.b64"
 
-# Detached, domain-separated ed25519 sigs over the UKI and stage2 (SIGN=1): lockboot-deploy signs
+# Detached, domain-separated ed25519 sigs over the UKI and stage2 (SIGN=1): lockboot-cli signs
 # sha256(domain)||sha256(payload), which stage0/stage1 verify against the pinned pubkey. Served as
 # <name>.sig; each verifier fetches <url>.sig in ed25519 mode.
-build/%/linux.efi.sig: tools/build-uki/%/linux.efi build/keys/release.pem | deploy-bin
+build/%/linux.efi.sig: tools/build-uki/%/linux.efi build/keys/release.pem | cli
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c "\
 		mkdir -p build/$* && \
-		$(DEPLOY) sign --domain stage1.uki --key build/keys/release.pem \
+		$(CLI) sign --domain stage1.uki --key build/keys/release.pem \
 			--in tools/build-uki/$*/linux.efi --out build/$*/linux.efi.sig"
 
-build/%/stage2.sig: build/%/stage2 build/keys/release.pem | deploy-bin
+build/%/stage2.sig: build/%/stage2 build/keys/release.pem | cli
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c "\
 		mkdir -p build/$* && \
-		$(DEPLOY) sign --domain stage2.payload --key build/keys/release.pem \
+		$(CLI) sign --domain stage2.payload --key build/keys/release.pem \
 			--in build/$*/stage2 --out build/$*/stage2.sig"
 
 # Signed remote args for SIGN_ARGS=1: a JSON array of strings, domain-signed like the payloads.
 # stage1 fetches args.json + args.json.sig, verifies against the pinned key, and uses them as argv.
-build/%/args.json.sig: build/keys/release.pem | deploy-bin
+build/%/args.json.sig: build/keys/release.pem | cli
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c "\
 		mkdir -p build/$* && \
 		printf '%s' '[\"--from\",\"signed-args\"]' > build/$*/args.json && \
-		$(DEPLOY) sign --domain stage2.args --key build/keys/release.pem \
+		$(CLI) sign --domain stage2.args --key build/keys/release.pem \
 			--in build/$*/args.json --out build/$*/args.json.sig"
 
 # Guard the arch-less form with a helpful message instead of "no rule to make target".
@@ -277,7 +270,7 @@ test-chain-%: tools/build-uki/%/linux.efi build/%/stage2 \
 			S2_SHA=$$(sha256sum "$$D/stage2" | cut -d' ' -f1); \
 			printf '{ "_stage2": { "%s": { "payload": { "url": "%s/stage2", "sha256": "%s"%s } } } }\n' "$*" "$$H" "$$S2_SHA" "$$INLINE_ARGS" > "$$D/stage2.manifest.json"; \
 			$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c \
-				"$(DEPLOY) sign --domain stage2.manifest --key build/keys/release.pem --in $$D/stage2.manifest.json --out $$D/stage2.manifest.json.sig"; \
+				"$(CLI) sign --domain stage2.manifest --key build/keys/release.pem --in $$D/stage2.manifest.json --out $$D/stage2.manifest.json.sig"; \
 			S2="\"$*\": { \"manifest\": { \"url\": \"$$H/stage2.manifest.json\", \"ed25519\": \"$$PUB\" } }"; \
 			echo "user-data: _stage2 via signed manifest (pubkey $$PUB)"; \
 		else \
