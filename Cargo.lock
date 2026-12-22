@@ -658,9 +658,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 
 [[package]]
+name = "lockboot-bootdisk"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "getrandom",
  "rustls",
@@ -671,7 +679,7 @@ dependencies = [
 [[package]]
 name = "lockboot-metadata"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "lockboot-sign",
@@ -682,11 +690,20 @@ dependencies = [
 [[package]]
 name = "lockboot-sign"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "ed25519-compact",
  "sha2",
+]
+
+[[package]]
+name = "lockboot-userdata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "base64",
+ "lockboot-http",
 ]
 
 [[package]]
@@ -1283,12 +1300,12 @@ name = "stage1"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64",
  "hex",
  "libc",
+ "lockboot-bootdisk",
  "lockboot-http",
  "lockboot-metadata",
- "lockboot-sign",
+ "lockboot-userdata",
  "serde_json",
  "sha2",
  "vaportpm-attest",

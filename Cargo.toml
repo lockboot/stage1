@@ -20,11 +20,14 @@ vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "2d1877b
 
 # The shared crates from lockboot/common, all at one commit: the HTTP/1.1 + TLS 1.3 client (rustls
 # no_std unbuffered client, RustCrypto provider, webpki-roots, TLS 1.3 only), the user-data types and
-# signed-manifest resolver, and the domain-separated ed25519 signatures. stage0 runs the same code.
+# signed-manifest resolver, payload admission, user-data fetching, boot disk discovery, and the
+# domain-separated ed25519 signatures. stage0 runs the same code.
 # The boot tests build lockboot-cli from this rev too (Makefile).
-lockboot-http = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0", features = ["std"] }
-lockboot-metadata = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0" }
-lockboot-sign = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0" }
+lockboot-bootdisk = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-http = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0", features = ["std"] }
+lockboot-metadata = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-sign = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-userdata = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
 
 [profile.release]
 opt-level = "z"     # Optimize for size

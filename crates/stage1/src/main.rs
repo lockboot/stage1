@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use anyhow::{anyhow, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use lockboot_http::net::{SystemClock, TcpConnector};
-use lockboot_http::{Client, Error as HttpError, Method, Sink};
-use lockboot_metadata::{resolve, substitute, Admit, Arch, Fetch, Stage, UrlList, UserData};
-use lockboot_sign::{verify, verify_digest, Domain};
+use lockboot_http::{Client, Error as HttpError, Sink};
+use lockboot_metadata::{admit, resolve, Arch, Fetch, Stage, UserData};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
 use std::fs;
@@ -20,12 +18,6 @@ mod bootdisk;
 use vaportpm_attest as tpm;
 use vaportpm_attest::{PcrOps, Tpm};
 
-const EC2_TOKEN_URL: &str = "http://169.254.169.254/latest/api/token";
-const EC2_METADATA_URL: &str = "http://169.254.169.254/latest/user-data";
-const GCP_METADATA_URL: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/attributes/user-data";
-const AZURE_METADATA_URL: &str =
-    "http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-02-01&format=text";
 const TMP_DIR: &str = "/tmp";
 
 // stage1 measures only loaded code: PCR 14 = SHA-256 of the stage2 binary, nothing else.
@@ -193,97 +185,6 @@ fn extend_pcrs(binary_sha256: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Download the first URL that responds (fallback across mirrors for resiliency).
-fn download_first(urls: &[String]) -> Result<Vec<u8>> {
-    let mut last: Option<anyhow::Error> = None;
-    for url in urls {
-        match download_binary(url) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) => {
-                ktseprintln!("url unavailable: {url} ({e:#})");
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow!("no url provided")))
-}
-
-/// Fetch + verify signed remote args (a JSON string array) against `pubkey`, returning
-/// argv that overrides inline args. Signature from `args_sig_url`, else `<args_url>.sig`.
-fn fetch_signed_args(
-    args_url: &UrlList,
-    args_sig_url: Option<&UrlList>,
-    pubkey: &str,
-    payload_hash: &str,
-) -> Result<Vec<String>> {
-    let args_urls = substitute(args_url, payload_hash);
-    let args_sig_urls = match args_sig_url {
-        Some(u) => substitute(u, payload_hash),
-        None => args_urls.iter().map(|u| format!("{u}.sig")).collect(),
-    };
-    let args_bytes = download_first(&args_urls)?;
-    let signature = download_first(&args_sig_urls)?;
-    verify(pubkey, Domain::Stage2Args, &args_bytes, &signature)
-        .map_err(|m| anyhow!("signed args verification failed: {m}"))?;
-    let args: Vec<String> = serde_json::from_slice(&args_bytes)
-        .context("signed args must be a JSON array of strings")?;
-    ktseprintln!("args: {} signed (ed25519)", args.len());
-    Ok(args)
-}
-
-/// Try each payload URL until one downloads and admits (mirrors are safe — every
-/// candidate must still pass the same pin/signature).
-fn admit_payload(urls: &[String], mode: &Admit) -> Result<(Staged, Option<Vec<String>>)> {
-    let mut last: Option<anyhow::Error> = None;
-    for url in urls {
-        match admit_from(url, mode) {
-            Ok(result) => return Ok(result),
-            Err(e) => {
-                ktseprintln!("payload url rejected: {url} ({e:#})");
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow!("no payload url provided")))
-}
-
-/// Download one payload candidate into a sealed memfd and run admission control on its digest
-/// (a GATE — never measured).
-fn admit_from(url: &str, mode: &Admit) -> Result<(Staged, Option<Vec<String>>)> {
-    let staged = download_to_memfd(url)?;
-    let hash = hex::encode(staged.sha256);
-    let mut signed_args = None;
-    match mode {
-        Admit::Sha256(expected) => {
-            if !hash.eq_ignore_ascii_case(expected) {
-                return Err(anyhow!(
-                    "SHA256 checksum mismatch!\nExpected: {expected}\nActual:   {hash}"
-                ));
-            }
-            ktseprintln!("verified: sha256:{hash} (sha256 pin)");
-        }
-        Admit::Ed25519 {
-            pubkey,
-            sig_url,
-            args_url,
-            args_sig_url,
-        } => {
-            let sig_urls = match sig_url {
-                Some(u) => substitute(u, &hash),
-                None => vec![format!("{url}.sig")],
-            };
-            let signature = download_first(&sig_urls)?;
-            verify_digest(pubkey, Domain::Stage2Payload, &staged.sha256, &signature)
-                .map_err(|m| anyhow!("ed25519 verification failed: {m}"))?;
-            ktseprintln!("verified: sha256:{hash} (ed25519 key:{pubkey})");
-            if let Some(au) = args_url {
-                signed_args = Some(fetch_signed_args(au, args_sig_url.as_ref(), pubkey, &hash)?);
-            }
-        }
-    }
-    Ok((staged, signed_args))
-}
-
 fn stage2(parsed: ParsedData) -> Result<()> {
     let (staged, args, stdin_config) = resolve_payload(&parsed.raw_json)?;
 
@@ -309,16 +210,28 @@ impl Fetch for Net {
     }
 }
 
-/// Resolve `_stage2.<arch>` to a concrete payload (following signed manifests, see
-/// lockboot-metadata) and admit it. Returns the payload, its argv, and the JSON handed to stage2 on
-/// stdin (the merged doc, or, when no manifest was resolved, the received bytes unchanged).
+/// Resolve `_stage2.<arch>` to a concrete payload (following signed manifests) and admit it, both in
+/// lockboot-metadata. The payload is streamed into a sealed memfd and admitted by the digest of what
+/// that holds. Returns the payload, its argv, and the JSON handed to stage2 on stdin (the merged
+/// doc, or, when no manifest was resolved, the received bytes unchanged).
 fn resolve_payload(raw_json: &[u8]) -> Result<(Staged, Vec<String>, Vec<u8>)> {
     let arch = Arch::current().ok_or_else(|| anyhow!("unsupported architecture"))?;
     let r =
         resolve(raw_json, Stage::Stage2, arch, &mut Net).map_err(|e| anyhow!("_stage2: {e}"))?;
-    let (binary, signed_args) = admit_payload(&r.payload.url.0, &r.admit)?;
-    let args = signed_args.or(r.payload.args).unwrap_or_default();
-    Ok((binary, args, r.document))
+    let admitted = admit(&r, Stage::Stage2, &mut Net, |_, url| {
+        let staged = download_to_memfd(url).map_err(|e| format!("{e:#}"))?;
+        let sha256 = staged.sha256;
+        Ok((staged, sha256))
+    })
+    .map_err(|e| anyhow!("_stage2: {e}"))?;
+    // Signed args are a JSON array of strings, and override inline ones.
+    let args = match admitted.signed_args {
+        Some(bytes) => {
+            serde_json::from_slice(&bytes).context("signed args must be a JSON array of strings")?
+        }
+        None => r.payload.args.unwrap_or_default(),
+    };
+    Ok((admitted.payload, args, r.document))
 }
 
 fn log_hash(label: &str, data: &[u8]) {
@@ -340,84 +253,12 @@ fn http_client() -> Result<Client> {
     Client::new("stage1", Arc::new(SystemClock)).map_err(http_err)
 }
 
-/// One request; the response body whatever the status (the metadata services).
-fn request(
-    client: &Client,
-    method: Method,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<Vec<u8>> {
-    Ok(client
-        .request(&mut NET.clone(), method, url, headers)
-        .map_err(http_err)?
-        .body)
-}
-
-/// Try to fetch user-data from AWS EC2 IMDSv2
-fn try_fetch_ec2(client: &Client) -> Result<ParsedData> {
-    // IMDSv2: First, obtain a session token
-    let token = request(
-        client,
-        Method::Put,
-        EC2_TOKEN_URL,
-        &[("X-aws-ec2-metadata-token-ttl-seconds", "21600")], // 6 hours
-    )
-    .context("Failed to obtain IMDSv2 session token")?;
-    let token = String::from_utf8_lossy(&token).into_owned();
-    // IMDSv2: Use the token to fetch user-data
-    let body = request(
-        client,
-        Method::Get,
-        EC2_METADATA_URL,
-        &[("X-aws-ec2-metadata-token", &token)],
-    )
-    .context("Failed to fetch EC2 user-data")?;
-    log_hash(EC2_METADATA_URL, &body);
-    parse_json_to_config(body)
-}
-
-/// Try to fetch user-data from GCP metadata service
-/// See: https://cloud.google.com/compute/docs/storing-retrieving-metadata
-fn try_fetch_gcp(client: &Client) -> Result<ParsedData> {
-    let body = request(
-        client,
-        Method::Get,
-        GCP_METADATA_URL,
-        &[("Metadata-Flavor", "Google")],
-    )
-    .context("Failed to fetch GCP user-data")?;
-    log_hash(GCP_METADATA_URL, &body);
-    parse_json_to_config(body)
-}
-
-/// Try to fetch user-data from Azure IMDS
-/// See: https://learn.microsoft.com/en-us/azure/virtual-machines/instance-metadata-service?tabs=linux#get-user-data
-/// See: https://learn.microsoft.com/en-us/azure/virtual-machines/user-data
-fn try_fetch_azure(client: &Client) -> Result<ParsedData> {
-    let body = request(
-        client,
-        Method::Get,
-        AZURE_METADATA_URL,
-        &[("Metadata", "true")],
-    )
-    .context("Failed to fetch Azure user-data")?;
-    let body = String::from_utf8_lossy(&body);
-    // Azure returns base64-encoded data, so decode it
-    let decoded = STANDARD
-        .decode(body.as_bytes())
-        .context("Failed to decode base64-encoded Azure user-data")?;
-    log_hash(AZURE_METADATA_URL, &decoded);
-    let parsed = parse_json_to_config(decoded)?;
-    Ok(parsed)
-}
-
-/// Try to fetch metadata from all cloud providers
+/// The user-data document from this cloud's metadata service.
 fn fetch_cloud_metadata() -> Result<ParsedData> {
-    let client = http_client()?;
-    try_fetch_ec2(&client)
-        .or_else(|_| try_fetch_gcp(&client))
-        .or_else(|_| try_fetch_azure(&client))
-        .context("Failed to fetch metadata from any cloud provider (tried EC2, GCP, Azure)")
+    let (provider, data) =
+        lockboot_userdata::fetch(&http_client()?, &mut NET.clone()).map_err(|e| anyhow!(e))?;
+    log_hash(&format!("user-data from {}", provider.name()), &data);
+    parse_json_to_config(data)
 }
 
 /// GET `url` (following redirects) and require a 2xx response. Any host may serve the bytes:
