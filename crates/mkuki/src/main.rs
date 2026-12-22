@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{filter::LevelFilter, EnvFilter};
@@ -141,7 +141,8 @@ fn main() -> Result<()> {
     if let Some(key_path) = &args.sign_key {
         let pem = std::fs::read_to_string(key_path)
             .with_context(|| format!("reading signing key {}", key_path.display()))?;
-        let s = sign::sign(&pem, sign::Domain::Stage1Uki, &image)?;
+        let s = sign::sign(&pem, sign::Domain::Stage1Uki, &image)
+            .map_err(|m| anyhow!("signing with {}: {m}", key_path.display()))?;
         let sig_path = sig_path(&args.out);
         std::fs::write(&sig_path, &s.signature)
             .with_context(|| format!("writing {}", sig_path.display()))?;

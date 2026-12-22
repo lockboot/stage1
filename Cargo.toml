@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/stage1", "crates/example-stage2", "crates/mkuki", "crates/ed25519-sign", "crates/metadata", "crates/deploy"]
+members = ["crates/stage1", "crates/example-stage2", "crates/mkuki"]
 resolver = "2"
 
 [workspace.package]
@@ -13,21 +13,21 @@ sha2 = "0.10"
 anyhow = "1.0"
 hex = "0.4"
 libc = "0.2"
-# ed25519 verification for signed-mode payloads (verify-only). Same crate stage0/mkuki
-# use — the detached .sig is a cross-repo wire contract.
-ed25519-compact = { version = "2", default-features = false }
-
 # Pinned to an immutable SHA + a `version` guard (the build fails if the rev drifts to a commit
 # whose crate version isn't 0.4.2): the vaportpm v0.4.2 release commit. After changing the rev,
 # `make update-vaportpm` re-resolves Cargo.lock.
 vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "2d1877b273c5b6d7e477fbf2f897137ef50bc59f", version = "=0.4.2" }
 
-# HTTP/1.1 + TLS 1.3 for the metadata services and the stage2 download: the shared lockboot-http
-# client from lockboot/common, the same code stage0 runs (rustls no_std unbuffered client,
-# RustCrypto provider, webpki-roots, TLS 1.3 only: no TLS 1.2 compiled in). Replaces reqwest.
-# Pinned to an immutable SHA + a `version` guard, like vaportpm (lockboot/common#1's head until
-# common is tagged; then its release commit).
-lockboot-http = { git = "https://github.com/lockboot/common", rev = "7fcd0422b88513421a1f7b5eee58048510f98edd", version = "=0.1.0" }
+# The shared crates from lockboot/common, all at one commit: the HTTP/1.1 + TLS 1.3 client (rustls
+# no_std unbuffered client, RustCrypto provider, webpki-roots, TLS 1.3 only), the user-data types and
+# signed-manifest resolver, payload admission, user-data fetching, boot disk discovery, and the
+# domain-separated ed25519 signatures. stage0 runs the same code.
+# The boot tests build lockboot-cli from this rev too (Makefile).
+lockboot-bootdisk = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-http = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0", features = ["std"] }
+lockboot-metadata = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-sign = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
+lockboot-userdata = { git = "https://github.com/lockboot/common", rev = "5a682d612e27ccb3ec0b006c48b31138a4991dde", version = "=0.1.0" }
 
 [profile.release]
 opt-level = "z"     # Optimize for size

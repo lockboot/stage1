@@ -91,7 +91,7 @@ Launch an EC2 instance with the configuration in the user-data field. The `stage
 ### Option 2: Manual Testing (config on stdin)
 
 ```bash
-# Generate user-data.json with the `deploy` tool (lockboot-deploy), then pipe it in:
+# Generate user-data.json with `lockboot-cli` (lockboot/common), then pipe it in:
 sudo stage1 < user-data.json
 # or
 curl -s https://lockboot.s3.us-east-1.amazonaws.com/examples/stage2/user-data.example.json | sudo stage1

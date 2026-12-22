@@ -360,17 +360,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deploy"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "ed25519-sign",
- "metadata",
- "serde_json",
-]
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -448,16 +437,6 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "ed25519-sign"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "base64",
- "ed25519-compact",
- "sha2",
 ]
 
 [[package]]
@@ -679,14 +658,52 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 
 [[package]]
+name = "lockboot-bootdisk"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=7fcd0422b88513421a1f7b5eee58048510f98edd#7fcd0422b88513421a1f7b5eee58048510f98edd"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "getrandom",
  "rustls",
  "rustls-rustcrypto",
  "webpki-roots",
+]
+
+[[package]]
+name = "lockboot-metadata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "base64",
+ "lockboot-sign",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lockboot-sign"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "base64",
+ "ed25519-compact",
+ "sha2",
+]
+
+[[package]]
+name = "lockboot-userdata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "base64",
+ "lockboot-http",
 ]
 
 [[package]]
@@ -711,16 +728,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
-name = "metadata"
-version = "0.3.0"
-dependencies = [
- "base64",
- "ed25519-compact",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -737,8 +744,8 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
- "ed25519-sign",
  "flate2",
+ "lockboot-sign",
  "sha2",
  "tar",
  "tracing",
@@ -1293,12 +1300,12 @@ name = "stage1"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64",
- "ed25519-sign",
  "hex",
  "libc",
+ "lockboot-bootdisk",
  "lockboot-http",
- "metadata",
+ "lockboot-metadata",
+ "lockboot-userdata",
  "serde_json",
  "sha2",
  "vaportpm-attest",
